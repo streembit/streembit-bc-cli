@@ -1,6 +1,6 @@
 {
   "name": "streembit-bc-cli",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Streembit CLI: wallet, transactions and chain queries through a read mirror; signed transactions go to the Accountable Node",
   "license": "MIT",
   "repository": {
@@ -46,7 +46,7 @@
   "dependencies": {
     "chalk": "4.1.2",
     "decimal.js": "10.6.0",
-    "streembit-bc-sdk": "1.0.2",
+    "streembit-bc-sdk": "1.0.3",
     "streembit-bc-types": "1.0.3"
   },
   "devDependencies": {

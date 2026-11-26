@@ -1,7 +1,7 @@
 /**
  * The commands that need no prompt, against a fake read mirror and a fake Accountable Node. Every read must
  * reach the mirror, the contract metadata of fetchContract included; the node receives signed transactions
- * only. Anything else the node receives fails the test.
+ * and the faucet request only. Anything else the node receives fails the test.
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,7 +22,8 @@ import { PassThrough } from 'node:stream';
 import { splitArgs, registerCommand, clearCommands, startRepl, askShell } from '../src/cli/shell';
 import { promptConfirm, promptPassword } from '../src/cli/input';
 import { parseArgs } from '../src/cli/args';
-import { addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd } from '../src/commands/wallet';
+import { printedErrors } from '../src/cli/output';
+import { faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd } from '../src/commands/wallet';
 
 const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const PASSWORD = 'Wallet-File#2026';
@@ -36,6 +37,13 @@ let server: Server;
 let node: Server;
 let nodeRequests: string[] = [];
 let submitted: Array<Record<string, unknown>> = [];
+// The network the fake mirror reports, the requests it received, and how the fake node answers the faucet route with the bodies it received there
+let mirrorNetwork = 'devnet';
+let mirrorRequests: string[] = [];
+type FaucetAnswer = 'included' | 'pending' | 'mainnet' | 'validator' | 'funded' | 'empty' | 'rejected';
+let faucetAnswer: FaucetAnswer = 'included';
+let faucetBodies: string[] = [];
+const FAUCET_TXID = 'd'.repeat(64);
 let lines: string[] = [];
 let errors: string[] = [];
 const originalLog = console.log;
@@ -43,11 +51,12 @@ const originalError = console.error;
 
 function handle(req: IncomingMessage, res: ServerResponse): void {
     const url = req.url || '';
+    mirrorRequests.push(`${req.method} ${url}`);
     const reply = (status: number, body: unknown): void => {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(body));
     };
-    if (url === '/api/v1/status') return reply(200, { chainId: 1337, version: 1, network: 'devnet', height: 42, tip: 'ab'.repeat(32) });
+    if (url === '/api/v1/status') return reply(200, { chainId: 1337, version: 1, network: mirrorNetwork, height: 42, tip: 'ab'.repeat(32) });
     if (url === `/api/v1/accounts/${ADDRESS0}`) return reply(200, { address: ADDRESS0, balance: '2', sequence: 1 });
     if (url === `/api/v1/accounts/${ADDRESS0}/transactions?limit=20`) {
         return reply(200, { transactions: [{ txid: 'a'.repeat(64), type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000000, blockCount: 7 }] });
@@ -75,6 +84,18 @@ function handleNode(req: IncomingMessage, res: ServerResponse): void {
             if (tx.sequence !== 3) return reply(400, { error: 'ERR_INVALID_SEQUENCE', message: `Transaction carries sequence ${tx.sequence}, the chain expects 3`, details: { field: 'sequence', expected: 3 } });
             submitted.push(tx);
             return reply(200, { txid: SUBMITTED_TXID, status: 'included' });
+        }
+        if (req.method === 'POST' && url === '/api/v1/faucet') {
+            // The answers of the Accountable Node's faucet route (handleFaucet in the blockchain repository)
+            faucetBodies.push(text);
+            const address = (JSON.parse(text) as { address?: string }).address;
+            if (faucetAnswer === 'pending') return reply(202, { txid: FAUCET_TXID, status: 'pending', amount: '0.5' });
+            if (faucetAnswer === 'mainnet') return reply(403, { error: 'ERR_FORBIDDEN', message: 'The faucet is not available on mainnet', details: { network: 'mainnet' } });
+            if (faucetAnswer === 'validator') return reply(403, { error: 'ERR_FORBIDDEN', message: 'The faucet is served by the Accountable Node only', details: { field: 'node' } });
+            if (faucetAnswer === 'funded') return reply(400, { error: 'ERR_INVALID_TRANSACTION', message: `Address ${address} already holds 0.5 SBRIT or more`, details: { field: 'address', limit: '0.5' } });
+            if (faucetAnswer === 'empty') return reply(400, { error: 'ERR_INSUFFICIENT_BALANCE', message: 'The faucet holds less than 0.51 SBRIT; try again later', details: { field: 'faucet', required: '0.51' } });
+            if (faucetAnswer === 'rejected') return reply(400, { error: 'ERR_INVALID_TRANSACTION', message: 'Faucet transfer rejected', details: { txid: FAUCET_TXID } });
+            return reply(200, { txid: FAUCET_TXID, status: 'included', amount: '0.5' });
         }
         reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'not found' });
     });
@@ -118,6 +139,26 @@ describe('Wallet commands', () => {
         errors = [];
         nodeRequests = [];
         submitted = [];
+        mirrorRequests = [];
+        faucetBodies = [];
+    }
+
+    /**
+     * Run the faucet command once, with the network the mirror reports and the answer the node gives.
+     * @returns The number of errors the command printed: a one-shot run exits with code 1 when it is above zero, with 0 otherwise
+     */
+    async function runFaucet(args: string[], network: string = 'devnet', answer: FaucetAnswer = 'included'): Promise<number> {
+        reset();
+        mirrorNetwork = network;
+        faucetAnswer = answer;
+        const before = printedErrors();
+        try {
+            await faucetCmd.handler(args);
+        } finally {
+            mirrorNetwork = 'devnet';
+            faucetAnswer = 'included';
+        }
+        return printedErrors() - before;
     }
 
     it('splits and parses arguments like the node CLI, including --flag=value', () => {
@@ -386,6 +427,93 @@ describe('Wallet commands', () => {
         await sendToAddressCmd.handler([ADDRESS0, OTHER, 'SBRIT', '0.5', '--yes']);
         assert.equal(output(), SUBMITTED_TXID);
         assert.equal(submitted[0].amount, '0.5');
+    });
+
+    it('faucet prints the grant as JSON on devnet and on testnet and sends the node one request with the address', async () => {
+        for (const network of ['devnet', 'testnet']) {
+            assert.equal(await runFaucet([OTHER], network), 0);
+            assert.deepEqual(JSON.parse(output()), { txid: FAUCET_TXID, address: OTHER, amount: '0.5', asset: 'SBRIT', status: 'included' });
+            assert.deepEqual(errors, []);
+            assert.deepEqual(mirrorRequests, ['GET /api/v1/status']);
+            assert.deepEqual(nodeRequests, ['POST /api/v1/faucet']);
+            assert.deepEqual(faucetBodies.map(body => JSON.parse(body)), [{ address: OTHER }]);
+        }
+    });
+
+    it('faucet without an address opens the wallet and asks for account 0, address 0', async () => {
+        assert.equal(await runFaucet([]), 0);
+        assert.deepEqual(JSON.parse(output()), { txid: FAUCET_TXID, address: ADDRESS0, amount: '0.5', asset: 'SBRIT', status: 'included' });
+        assert.deepEqual(nodeRequests, ['POST /api/v1/faucet']);
+        assert.deepEqual(faucetBodies.map(body => JSON.parse(body)), [{ address: ADDRESS0 }]);
+    });
+
+    it('faucet prints a pending grant the same way, with a note on standard error and no error', async () => {
+        assert.equal(await runFaucet([OTHER], 'devnet', 'pending'), 0);
+        assert.deepEqual(JSON.parse(output()), { txid: FAUCET_TXID, address: OTHER, amount: '0.5', asset: 'SBRIT', status: 'pending' });
+        assert.equal(errors.length, 1);
+        assert.match(errors[0], new RegExp(`^The grant was accepted and the node is still processing it: gettransaction ${FAUCET_TXID} `));
+    });
+
+    it('faucet on mainnet is refused by the SDK and nothing reaches the node', async () => {
+        assert.equal(await runFaucet([OTHER], 'mainnet'), 1);
+        assert.equal(output(), '');
+        assert.match(errors.join('\n'), /faucet failed: The faucet is not available on mainnet: it is served on devnet and testnet only\. No request was sent to the Accountable Node\./);
+        assert.deepEqual(nodeRequests, []);
+    });
+
+    it('faucet reports each refusal of the node in plain words', async () => {
+        assert.equal(await runFaucet([OTHER], 'testnet', 'mainnet'), 1);
+        assert.match(errors.join('\n'), /faucet failed: The faucet is not available on mainnet\. The node at http:\/\/127\.0\.0\.1:\d+ refused the request and paid nothing\./);
+        assert.deepEqual(nodeRequests, ['POST /api/v1/faucet']);
+        assert.equal(output(), '');
+
+        assert.equal(await runFaucet([OTHER], 'devnet', 'validator'), 1);
+        assert.match(errors.join('\n'), /faucet failed: The faucet is served by the Accountable Node only\. The node at http:\/\/127\.0\.0\.1:\d+ refused the request and paid nothing\./);
+        assert.equal(output(), '');
+
+        assert.equal(await runFaucet([OTHER], 'devnet', 'funded'), 1);
+        assert.match(errors.join('\n'), new RegExp(`faucet failed: Address ${OTHER} already holds 0\\.5 SBRIT or more: .*Nothing was paid\\.`));
+        assert.equal(output(), '');
+
+        assert.equal(await runFaucet([OTHER], 'devnet', 'empty'), 1);
+        assert.match(errors.join('\n'), /faucet failed: The faucet is empty: .*Try again later\./);
+        assert.equal(output(), '');
+
+        assert.equal(await runFaucet([OTHER], 'devnet', 'rejected'), 1);
+        assert.match(errors.join('\n'), /faucet failed: Faucet transfer rejected \[ERR_INVALID_TRANSACTION\]/);
+        assert.equal(output(), '');
+    });
+
+    it('faucet reports a node that does not answer, with its address', async () => {
+        // An address nothing listens on: a server that was started for its port and closed again
+        const closed = createServer();
+        await new Promise<void>(resolve => closed.listen(0, '127.0.0.1', resolve));
+        const closedUrl = `http://127.0.0.1:${port(closed)}`;
+        await new Promise<void>(resolve => closed.close(() => resolve()));
+        configureApi(closedUrl);
+        try {
+            assert.equal(await runFaucet([OTHER]), 1);
+        } finally {
+            configureApi(`http://127.0.0.1:${port(node)}`);
+        }
+        assert.ok(errors.join('\n').includes(`faucet failed: The node API at ${closedUrl} did not answer`));
+        assert.equal(output(), '');
+        assert.deepEqual(nodeRequests, []);
+    });
+
+    it('faucet refuses an invalid address, a contract address and a second argument before any request', async () => {
+        assert.equal(await runFaucet(['nope']), 1);
+        assert.match(errors.join('\n'), /Invalid address: nope\. The faucet pays a user address\./);
+        assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+
+        assert.equal(await runFaucet([CONTRACT]), 1);
+        assert.ok(errors.join('\n').includes(`Invalid address: ${CONTRACT}. The faucet pays a user address.`));
+        assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+
+        assert.equal(await runFaucet([OTHER, ADDRESS0]), 1);
+        assert.match(errors.join('\n'), /Usage: faucet \[address\]/);
+        assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+        assert.equal(output(), '');
     });
 
     it('getcontract and contract-call-send read the contract with the SDK and submit the signed call', async () => {

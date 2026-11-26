@@ -3,8 +3,9 @@
  *
  * The wallet file and the keys are local; everything about the chain is read from the read mirror's
  * public HTTP API through the SDK's client (READ_URL). Sending builds and signs the transfer here with
- * the SDK and submits it to the Accountable Node (NODE_URL), the only request the node receives; it
- * attests the transfer and puts it in the mempool. Command names follow the Bitcoin CLI where one exists.
+ * the SDK and submits it to the Accountable Node (NODE_URL); it attests the transfer and puts it in the mempool.
+ * The node receives one more request from here, the faucet request of a test network. Command names follow the
+ * Bitcoin CLI where one exists.
  */
 
 import { CommandDef } from '../cli/shell';
@@ -12,9 +13,9 @@ import { HDWallet } from '../wallet';
 import { NetworkKnown, setNetwork } from '../config';
 import { validatePassword, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, SoftwareSigner, txToString } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, ApiError } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError } from 'streembit-bc-sdk/api';
 import type { TransactionRecord, WalletTransactionRecord } from 'streembit-bc-sdk/api';
-import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey } from 'streembit-bc-types';
+import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
 import type { Transaction } from 'streembit-bc-types';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -710,6 +711,73 @@ export const addressBalanceCmd: CommandDef = {
 };
 
 /**
+ * A refusal of the faucet as the user should read it. The node's refusals are told apart by their status, code
+ * and details: 403 is a node that serves no faucet (another network, or a validator), a 400 that names the limit
+ * is an address that holds the grant already, and an insufficient balance is the node's own address. Everything
+ * else is shown as it came, the SDK's own refusal on another network and a node that did not answer included.
+ * @param error What requestFaucet threw
+ * @param address The address the grant was asked for
+ */
+function describeFaucetError(error: unknown, address: string): string {
+    if (error instanceof ApiError) {
+        const details = typeof error.details === 'object' && error.details !== null ? error.details as Record<string, unknown> : {};
+        if (error.status === 403) {
+            return `${error.message}. The node at ${apiBaseUrl()} refused the request and paid nothing.`;
+        }
+        if (error.status === 400 && typeof details.limit === 'string') {
+            return `Address ${address} already holds ${details.limit} ${AssetId.SBRIT} or more: the faucet pays only an address that holds less. Nothing was paid.`;
+        }
+        if (error.code === ErrorCode.ERR_INSUFFICIENT_BALANCE) {
+            return 'The faucet is empty: the address of the node cannot pay the grant now. Try again later.';
+        }
+    }
+    return describeApiError(error);
+}
+
+/**
+ * faucet: test SBRIT for an address, paid by the Accountable Node of a test network from its own address, so that
+ * a new participant can pay the fee of a first transaction. The address is the argument, any user address, or
+ * account 0, address 0 of the wallet when left out. Nothing is signed or spent here, so there is no confirmation.
+ * The network check is the SDK's: requestFaucet reads the network from the mirror and sends nothing to the node
+ * outside devnet and testnet. The node decides the amount. The answer is JSON; a grant the node is still
+ * processing is printed the same way, with a note beside it.
+ */
+export const faucetCmd: CommandDef = {
+    name: 'faucet',
+    summary: 'Get test SBRIT from the faucet of a test network',
+    usage: 'faucet [address]',
+    handler: async (args: string[]) => {
+        let address = '';
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length > 1) {
+                printError('Usage: faucet [address]');
+                return;
+            }
+            if (positional.length === 1) {
+                if (!validateAddress(positional[0]) || isContractAddress(positional[0])) {
+                    printError(`Invalid address: ${positional[0]}. The faucet pays a user address.`);
+                    return;
+                }
+                address = positional[0];
+            } else {
+                const wallet = await openWallet();
+                if (!wallet) return;
+                address = wallet.getAccount(0, 0).address;
+            }
+
+            const grant = await requestFaucet(address);
+            if (grant.status === 'pending') {
+                printNote(`The grant was accepted and the node is still processing it: gettransaction ${grant.txid} shows it once it is in a block`);
+            }
+            printLine(JSON.stringify({ txid: grant.txid, address, amount: grant.amount, asset: AssetId.SBRIT, status: grant.status }, null, 2));
+        } catch (error) {
+            printError(`faucet failed: ${describeFaucetError(error, address)}`);
+        }
+    }
+};
+
+/**
  * The chain height of the read mirror this wallet talks to
  */
 export const getBlockCountCmd: CommandDef = {
@@ -1383,6 +1451,7 @@ export const walletCommands: CommandDef[] = [
     walletTransactionsCmd,
     getChainInfoCmd,
     addressBalanceCmd,
+    faucetCmd,
     getBlockCountCmd,
     getBalanceCmd,
     getNewAddressCmd,

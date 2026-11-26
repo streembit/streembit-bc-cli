@@ -12,8 +12,8 @@ Use it if you want a Streembit wallet without a graphical interface, need to scr
 
 The Streembit CLI, the `streembit-cli` command: create or restore an HD wallet, receive and send SBRIT, call
 contracts, and read balances, history, transactions and chain information. Every read goes to a read mirror's
-public HTTP API; the Accountable Node receives signed transactions and the multisig requests, which it alone
-keeps. Command names follow the
+public HTTP API; the Accountable Node receives signed transactions, the multisig requests, which it alone
+keeps, and on a test network the faucet request. Command names follow the
 Bitcoin CLI where one exists, so an exchange integrates it the way it integrates `bitcoin-cli`. A client only:
 no node, no database, no node identity. The keys never leave the machine.
 
@@ -53,7 +53,7 @@ well, run `npm link` once in the directory; `npm unlink -g streembit-bc-cli` rem
 | Variable          | Default                       | Purpose                                                         |
 |-------------------|-------------------------------|-----------------------------------------------------------------|
 | `READ_URL`        | none, required                | A read mirror's public API: every read goes there                |
-| `NODE_URL`        | `http://127.0.0.1:8080`       | The Accountable Node's public API: transaction submission and multisig requests |
+| `NODE_URL`        | `http://127.0.0.1:8080`       | The Accountable Node's public API: transaction submission, multisig requests and the faucet request |
 | `WALLET_PASSWORD` | unset                         | The wallet password, for running without a prompt                |
 | `WALLET_DATA_DIR` | `<home>/.streembit/wallet`    | Where `wallet.json` is kept                                      |
 | `STREEMBIT_DEBUG` | unset                         | `1` prints the wallet's debug log to stderr                      |
@@ -128,6 +128,7 @@ means the same thing in both.
 | `wallet-discover [max_addresses]` | find the used addresses of the wallet and track them |
 | `wallet-balance [account] [index]` | balance and sequence of a wallet address |
 | `addressbalance <address>` | balance and sequence of any address |
+| `faucet [address]` | test SBRIT from the Accountable Node of a test network, for the address or for account 0, address 0 of the wallet; see Faucet below |
 | `wallet-transactions [account] [index] [--count <n>]` | the newest transactions of one wallet address, as a table |
 | `wallet-mnemonic` | show the recovery phrase; the password is always typed |
 | `wallet-export <file>` | the same as `backupwallet` |
@@ -210,6 +211,47 @@ the file on this machine.
 On Linux and macOS a new wallet file, and a backup of it, is created readable by its owner only (permissions
 600), in a data directory created 700. A file that already exists keeps its permissions: a wallet created by
 an earlier version is tightened with `chmod 600 wallet.json`.
+
+## Faucet
+
+A new address on a test network holds no SBRIT, so it cannot pay the fee of its first transaction, for example
+a validator's registration. `faucet` asks the Accountable Node for test SBRIT: the node pays 0.5 SBRIT from
+its own address. It exists on `devnet` and `testnet` only.
+
+```bash
+streembit-cli faucet                    # to account 0, address 0 of the wallet; asks the wallet password
+streembit-cli faucet SYourAddress       # to any user address; opens no wallet
+```
+
+The answer is JSON on stdout, the same in the shell and as a single command:
+
+```json
+{
+  "txid": "…",
+  "address": "SYourAddress",
+  "amount": "0.5",
+  "asset": "SBRIT",
+  "status": "included"
+}
+```
+
+- `status` is `included` when the transfer is in a block, which is final: there are no confirmations to wait
+  for. It is `pending` when the node was still processing the transfer when it answered; the command then
+  prints a note on stderr and does not wait. `gettransaction <txid>` shows the transfer once it is in a block.
+- The amount is the node's decision; there is no amount option. The request is not signed, and nothing is
+  confirmed at a prompt, because nothing of the wallet is spent.
+- The network is read from the mirror first. On any other network than `devnet` and `testnet` nothing is sent
+  to the node. The faucet request is the only thing this command sends to `NODE_URL`.
+- A refusal is an error on stderr with exit code 1, and nothing was paid:
+
+| Refusal | Meaning |
+|---|---|
+| `The faucet is not available on <network> ...` | the mirror or the node is on a network without a faucet |
+| `The faucet is served by the Accountable Node only ...` | `NODE_URL` is a validator, not the Accountable Node |
+| `Address ... already holds 0.5 SBRIT or more ...` | the faucet pays only an address that holds less than the grant |
+| `The faucet is empty ...` | the node's own address cannot pay now; try again later |
+| `The node API at <url> did not answer ...` | the node at `NODE_URL` is not reachable |
+| `Invalid address ...` | not a Streembit user address; refused before any request |
 
 ## Known issues
 
