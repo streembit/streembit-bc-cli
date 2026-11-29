@@ -11,7 +11,7 @@
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
 import { NetworkKnown, setNetwork } from '../config';
-import { validatePassword, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, SoftwareSigner, txToString } from 'streembit-bc-sdk';
+import { validatePassword, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, SoftwareSigner, txToString, getPublicKey, createUserAddress } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
 import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError } from 'streembit-bc-sdk/api';
 import type { TransactionRecord, WalletTransactionRecord } from 'streembit-bc-sdk/api';
@@ -1009,23 +1009,50 @@ export const getNewAddressCmd: CommandDef = {
 };
 
 /**
- * getcontract: the metadata of a contract's active version, as the SDK's fetchContract delivers it
+ * The address of the contract registered under a name, for example validator_v1: the text of the cell
+ * NSkey.contractByName(name), read from the mirror; null while the mirror has no contract under the name.
+ * A cell that holds anything else than a contract address is an error.
+ */
+async function contractAddressByName(name: string): Promise<string | null> {
+    const key = NSkey.contractByName(name);
+    const cell = await fetchCell(key);
+    if (!cell) return null;
+    if (typeof cell.value !== 'string' || !validateAddress(cell.value) || !isContractAddress(cell.value)) {
+        throw new Error(`The cell ${key} does not hold a contract address`);
+    }
+    return cell.value;
+}
+
+/**
+ * getcontract: the metadata of a contract's active version, as the SDK's fetchContract delivers it; cid is the
+ * contract's address. The contract is named by its address or by the name it is registered under, such as
+ * validator_v1, accountable_node_v1 or governance_v1: a name is resolved to the address through the mirror.
  */
 export const getContractCmd: CommandDef = {
     name: 'getcontract',
-    summary: 'The metadata of a contract as JSON',
-    usage: 'getcontract <contract_address>',
+    summary: 'The address and the metadata of a contract as JSON, by its address or its name',
+    usage: 'getcontract <contract_address|contract_name>',
     handler: async (args: string[]) => {
         try {
             const { positional } = parseArgs(args);
             if (positional.length !== 1) {
-                printError('Usage: getcontract <contract_address>');
+                printError('Usage: getcontract <contract_address|contract_name>');
                 return;
             }
-            const cid = positional[0];
-            if (!validateAddress(cid) || !isContractAddress(cid)) {
-                printError(`Invalid contract address: ${cid}`);
-                return;
+            let cid = positional[0];
+            if (validateAddress(cid)) {
+                if (!isContractAddress(cid)) {
+                    printError(`Invalid contract address: ${cid}`);
+                    return;
+                }
+            } else {
+                // Not an address: the name of a contract
+                const address = await contractAddressByName(cid);
+                if (!address) {
+                    printError(`Contract ${cid} not found: it is not a contract address, and no contract is registered under that name`);
+                    return;
+                }
+                cid = address;
             }
             const meta = await fetchContract(cid);
             printLine(JSON.stringify({ cid: meta.cid, codehash: meta.codeHash, sandboxhash: meta.sandboxHash, location: meta.location }, null, 2));
@@ -1144,17 +1171,41 @@ export function readCallData(dataInput: string): Record<string, unknown> | null 
 }
 
 /**
+ * The sender of a contract call signed with --private-key: the key in lower case and its address, both derived
+ * with the SDK. The key is never printed, in an error neither.
+ * @returns The key and its address, or null after the error is printed
+ */
+function privateKeySender(privateKey: string): { privateKey: string; address: string } | null {
+    // An option given without a value is read as 'true', which fails this check as any other malformed key
+    if (!/^[0-9a-fA-F]{64}$/.test(privateKey)) {
+        printError('--private-key must be a private key of 64 hex characters');
+        return null;
+    }
+    try {
+        const key = privateKey.toLowerCase();
+        return { privateKey: key, address: createUserAddress(getPublicKey(key)) };
+    } catch {
+        // The 64 hex characters are not a key of the curve; the cause is not printed, it could quote the key
+        printError('--private-key is not a valid private key');
+        return null;
+    }
+}
+
+/**
  * Call a contract method from a wallet address: the call is built and signed here with the SDK and submitted to
  * the Accountable Node. The chain status, the balance, the sequence and the contract's hashes are read from the
  * mirror. --data is a JSON object or a file that holds one; a method without
  * parameters needs none. The sender is account 0, address 0 unless --from names another wallet address.
+ * With --private-key the call is signed with that key instead, a key that is in no wallet, such as the registered
+ * key of a node: the sender is the key's address, the wallet file is not opened and no password is asked; --from,
+ * when given as well, must be that address.
  * The review, the confirmation, --yes and the retry on a refused sequence are those of sendtoaddress.
  */
-const CALL_USAGE = 'contract-call-send --contract <address> --method <name> [--from <address>] [--data <json|file>] [--amount <n>] [--yes]';
+const CALL_USAGE = 'contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <hex>] [--data <json|file>] [--amount <n>] [--yes]';
 
 export const contractCallSendCmd: CommandDef = {
     name: 'contract-call-send',
-    summary: 'Call a contract method from a wallet address',
+    summary: 'Call a contract method from a wallet address, or signed with a private key',
     usage: CALL_USAGE,
     handler: async (args: string[]) => {
         try {
@@ -1166,6 +1217,7 @@ export const contractCallSendCmd: CommandDef = {
             const amount = options.get('amount') ?? '0';
             const asset = (options.get('asset') ?? AssetId.SBRIT).toUpperCase();
             const dataInput = options.get('data');
+            const privateKey = options.get('private-key');
 
             // An option given without a value is read as 'true': --method needs the name of the method
             if (!contract || !method || method === 'true') {
@@ -1196,16 +1248,30 @@ export const contractCallSendCmd: CommandDef = {
                 data = parsed;
             }
 
-            const wallet = await openWallet();
-            if (!wallet) return;
+            let senderKey: string;
+            if (privateKey !== undefined) {
+                // Signed with the given key: the sender is its address, and the wallet is not opened
+                const keySender = privateKeySender(privateKey);
+                if (!keySender) return;
+                if (from !== undefined && from !== keySender.address) {
+                    printError(`--from ${from} is not the address of the --private-key, which is ${keySender.address}`);
+                    return;
+                }
+                from = keySender.address;
+                senderKey = keySender.privateKey;
+            } else {
+                const wallet = await openWallet();
+                if (!wallet) return;
 
-            if (from === undefined) {
-                from = wallet.getAccount(0, 0).address;
-            }
-            const sender = await wallet.getAccountByAddress(from);
-            if (!sender) {
-                printError(`Address ${from} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
-                return;
+                if (from === undefined) {
+                    from = wallet.getAccount(0, 0).address;
+                }
+                const sender = await wallet.getAccountByAddress(from);
+                if (!sender) {
+                    printError(`Address ${from} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
+                    return;
+                }
+                senderKey = sender.privateKey;
             }
 
             const chain = await fetchStatus();
@@ -1225,6 +1291,9 @@ export const contractCallSendCmd: CommandDef = {
                 printLine('\nContract call review:');
                 printLine('='.repeat(60));
                 printLine(`From:     ${from}`);
+                if (privateKey !== undefined) {
+                    printLine('Signing key: --private-key');
+                }
                 printLine(`Contract: ${contract}`);
                 printLine(`Method:   ${method}`);
                 printLine(`Data:     ${data === undefined ? '(none)' : JSON.stringify(data)}`);
@@ -1244,7 +1313,6 @@ export const contractCallSendCmd: CommandDef = {
             }
 
             const call: ContractCallParams = { chainId: chain.chainId, version: chain.version, from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount, sequence: info.sequence + 1 };
-            const senderKey = sender.privateKey;
             const result = await submitWithSequenceRetry(call.sequence, sequence => signedJson(buildContractCallTx({ ...call, sequence }), senderKey));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);
@@ -1348,6 +1416,32 @@ export const validateAddressCmd: CommandDef = {
         const address = positional[0];
         const answer = validateAddress(address) ? { isvalid: true, address, iscontract: isContractAddress(address) } : { isvalid: false };
         printLine(JSON.stringify(answer, null, 2));
+    }
+};
+
+/**
+ * getaddress: the address of a public key, for example of a node's registered key, which is in no wallet; the
+ * address is what faucet and addressbalance take. The key is a compressed public key. No wallet and no network.
+ */
+export const getAddressCmd: CommandDef = {
+    name: 'getaddress',
+    summary: 'The address of a public key',
+    usage: 'getaddress <public key>',
+    handler: (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length !== 1) {
+                printError('Usage: getaddress <public key>');
+                return;
+            }
+            if (!/^0[23][0-9a-fA-F]{64}$/.test(positional[0])) {
+                printError('The public key must be a compressed public key: 66 hex characters that start with 02 or 03');
+                return;
+            }
+            printLine(createUserAddress(positional[0].toLowerCase()));
+        } catch (error) {
+            printError(`getaddress failed: ${toErrorMessage(error)}`);
+        }
     }
 };
 
@@ -1463,6 +1557,7 @@ export const walletCommands: CommandDef[] = [
     contractCallSendCmd,
     getBlockchainInfoCmd,
     validateAddressCmd,
+    getAddressCmd,
     getWalletInfoCmd,
     setLabelCmd,
     walletPassphraseChangeCmd,

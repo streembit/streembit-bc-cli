@@ -2,6 +2,7 @@
  * The commands that need no prompt, against a fake read mirror and a fake Accountable Node. Every read must
  * reach the mirror, the contract metadata of fetchContract included; the node receives signed transactions
  * and the faucet request only. Anything else the node receives fails the test.
+ * The contract addresses by name are cells of the mirror, read through its cell route.
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,6 +17,7 @@ process.env.WALLET_DATA_DIR = tempDir;
 
 import { configureApi, configureReadApi } from 'streembit-bc-sdk/api';
 import { deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, generateKeyPair, validateAddress } from 'streembit-bc-sdk';
+import { NSkey } from 'streembit-bc-types';
 import { HDWallet } from '../src/wallet';
 import { setNetwork } from '../src/config';
 import { PassThrough } from 'node:stream';
@@ -23,13 +25,19 @@ import { splitArgs, registerCommand, clearCommands, startRepl, askShell } from '
 import { promptConfirm, promptPassword } from '../src/cli/input';
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
-import { faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd } from '../src/commands/wallet';
+import { faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const PASSWORD = 'Wallet-File#2026';
 const ADDRESS0 = deriveFromSeed(seedFromMnemonic(MNEMONIC), 0, 0).address;
 const OTHER = createUserAddress(generateKeyPair().publicKey);
 const CONTRACT = createContractAddress('dist/node/smart-contracts/demo.js', generateKeyPair().publicKey, 1337);
+// A key that is in no wallet, as the registered key of a node, with its address; the mirror gives the address a balance
+const NODE_KEY = generateKeyPair();
+const NODE_KEY_ADDRESS = createUserAddress(NODE_KEY.publicKey);
+// The cells of the fake mirror: a contract registered by name, and a name cell that holds no contract address
+const CONTRACT_NAME = 'validator_v1';
+const BROKEN_NAME = 'broken_v1';
 const TXID = 'a'.repeat(64);
 const SUBMITTED_TXID = 'c'.repeat(64);
 
@@ -58,6 +66,11 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     };
     if (url === '/api/v1/status') return reply(200, { chainId: 1337, version: 1, network: mirrorNetwork, height: 42, tip: 'ab'.repeat(32) });
     if (url === `/api/v1/accounts/${ADDRESS0}`) return reply(200, { address: ADDRESS0, balance: '2', sequence: 1 });
+    if (url === `/api/v1/accounts/${NODE_KEY_ADDRESS}`) return reply(200, { address: NODE_KEY_ADDRESS, balance: '2', sequence: 1 });
+    // The mirror's cell route: the text of the cell, or 404 with the height while the mirror does not have the cell
+    if (url === `/api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(CONTRACT_NAME))}`) return reply(200, { key: NSkey.contractByName(CONTRACT_NAME), value: CONTRACT, height: 42 });
+    if (url === `/api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(BROKEN_NAME))}`) return reply(200, { key: NSkey.contractByName(BROKEN_NAME), value: 'not an address', height: 42 });
+    if (url.startsWith('/api/v1/cell?key=')) return reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'Cell not found', details: { height: 42 } });
     if (url === `/api/v1/accounts/${ADDRESS0}/transactions?limit=20`) {
         return reply(200, { transactions: [{ txid: 'a'.repeat(64), type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000000, blockCount: 7 }] });
     }
@@ -556,5 +569,135 @@ describe('Wallet commands', () => {
         await contractCallSendCmd.handler(['--contract', CONTRACT, '--method', 'ping']);
         assert.match(errors.join('\n'), /No terminal to confirm the contract call on/);
         assert.equal(submitted.length, 0);
+    });
+
+    it('getaddress prints the address of a compressed public key and refuses anything else, with no request', async () => {
+        assert.equal(walletCommands.includes(getAddressCmd), true);
+        reset();
+        await getAddressCmd.handler([NODE_KEY.publicKey]);
+        assert.equal(output(), NODE_KEY_ADDRESS);
+        assert.deepEqual(errors, []);
+        reset();
+        await getAddressCmd.handler([NODE_KEY.publicKey.toUpperCase()]);
+        assert.equal(output(), NODE_KEY_ADDRESS);
+        for (const bad of [`04${'a'.repeat(64)}`, NODE_KEY.publicKey.slice(2), `${NODE_KEY.publicKey}00`, `zz${NODE_KEY.publicKey.slice(2)}`, NODE_KEY_ADDRESS]) {
+            reset();
+            await getAddressCmd.handler([bad]);
+            assert.match(errors.join('\n'), /The public key must be a compressed public key: 66 hex characters that start with 02 or 03/);
+            assert.equal(output(), '');
+        }
+        reset();
+        await getAddressCmd.handler([]);
+        assert.match(errors.join('\n'), /Usage: getaddress <public key>/);
+        reset();
+        await getAddressCmd.handler([NODE_KEY.publicKey, NODE_KEY.publicKey]);
+        assert.match(errors.join('\n'), /Usage: getaddress <public key>/);
+        assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+    });
+
+    it('getcontract takes the name of a contract: the address is read from the name cell of the mirror, then the metadata', async () => {
+        reset();
+        await getContractCmd.handler([CONTRACT_NAME]);
+        assert.deepEqual(JSON.parse(output()), { cid: CONTRACT, codehash: '1'.repeat(64), sandboxhash: '2'.repeat(64), location: 'file_system' });
+        assert.deepEqual(errors, []);
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(CONTRACT_NAME))}`, `GET /api/v1/contracts/${CONTRACT}`]);
+        // An address is not looked up by name
+        reset();
+        await getContractCmd.handler([CONTRACT]);
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/contracts/${CONTRACT}`]);
+        reset();
+        await getContractCmd.handler(['nothing_v1']);
+        assert.match(errors.join('\n'), /Contract nothing_v1 not found: it is not a contract address, and no contract is registered under that name/);
+        assert.equal(output(), '');
+        reset();
+        await getContractCmd.handler([BROKEN_NAME]);
+        assert.match(errors.join('\n'), /getcontract failed: The cell contract\/name\/broken_v1 does not hold a contract address/);
+        assert.equal(output(), '');
+        reset();
+        await getContractCmd.handler([]);
+        assert.match(errors.join('\n'), /Usage: getcontract <contract_address\|contract_name>/);
+        assert.deepEqual(nodeRequests, []);
+    });
+
+    it('contract-call-send --private-key signs with the given key from its address and does not open the wallet', async () => {
+        const call = ['--contract', CONTRACT, '--method', 'register', '--data', `{"validatorId":"validator3","signing_pubkey":"${NODE_KEY.publicKey}"}`];
+        // The wallet session is closed and no password is configured: with no terminal, a command that opens the wallet fails
+        const configuredPassword = process.env.WALLET_PASSWORD;
+        delete process.env.WALLET_PASSWORD;
+        HDWallet.clearSession();
+        try {
+            reset();
+            await contractCallSendCmd.handler([...call, '--yes']);
+            assert.match(errors.join('\n'), /No terminal to type the wallet password on/);
+            assert.equal(submitted.length, 0);
+
+            reset();
+            await contractCallSendCmd.handler([...call, '--private-key', NODE_KEY.privateKey, '--yes']);
+            assert.equal(output(), SUBMITTED_TXID);
+            assert.match(errors.join('\n'), /sent again with sequence 3/);
+            assert.equal(HDWallet.isAuthenticated(), false);
+            assert.deepEqual(nodeRequests, ['POST /api/v1/transactions', 'POST /api/v1/transactions']);
+            assert.equal(submitted.length, 1);
+            assert.equal(submitted[0].type, 'contract_call');
+            assert.equal(submitted[0].from, NODE_KEY_ADDRESS);
+            assert.equal(submitted[0].to, CONTRACT);
+            assert.equal(submitted[0].method, 'register');
+            assert.equal(submitted[0].sequence, 3);
+            assert.ok(JSON.stringify(submitted[0].signature).includes(NODE_KEY.publicKey));
+            // The status, the sender's account and the contract are read from the mirror, as without the option
+            assert.deepEqual(mirrorRequests, ['GET /api/v1/status', `GET /api/v1/accounts/${NODE_KEY_ADDRESS}`, `GET /api/v1/contracts/${CONTRACT}`]);
+
+            // --from that names the address of the key is accepted; the key is taken in upper case as well
+            reset();
+            await contractCallSendCmd.handler([...call, '--from', NODE_KEY_ADDRESS, '--private-key', NODE_KEY.privateKey.toUpperCase(), '--yes']);
+            assert.equal(output(), SUBMITTED_TXID);
+            assert.equal(submitted[0].from, NODE_KEY_ADDRESS);
+
+            // The review names the derived address and the signing key, and never the key
+            reset();
+            await contractCallSendCmd.handler([...call, '--private-key', NODE_KEY.privateKey]);
+            assert.ok(lines.includes(`From:     ${NODE_KEY_ADDRESS}`));
+            assert.ok(lines.includes('Signing key: --private-key'));
+            assert.match(errors.join('\n'), /No terminal to confirm the contract call on/);
+            assert.equal([...lines, ...errors].join('\n').includes(NODE_KEY.privateKey), false);
+            assert.equal(submitted.length, 0);
+            assert.equal(HDWallet.isAuthenticated(), false);
+        } finally {
+            if (configuredPassword !== undefined) process.env.WALLET_PASSWORD = configuredPassword;
+            await HDWallet.initialize(PASSWORD);
+        }
+    });
+
+    it('contract-call-send --private-key stops on another --from and on a malformed key before any request, and never prints the key', async () => {
+        const call = ['--contract', CONTRACT, '--method', 'register'];
+        reset();
+        await contractCallSendCmd.handler([...call, '--from', ADDRESS0, '--private-key', NODE_KEY.privateKey, '--yes']);
+        assert.ok(errors.join('\n').includes(`--from ${ADDRESS0} is not the address of the --private-key, which is ${NODE_KEY_ADDRESS}`));
+        assert.equal([...lines, ...errors].join('\n').includes(NODE_KEY.privateKey), false);
+        assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+
+        // Too short, too long, not hex: not 64 hex characters. Zero and a number above the order of the curve: 64 hex characters that are no key
+        const malformed: Array<[string, RegExp]> = [
+            [NODE_KEY.privateKey.slice(1), /--private-key must be a private key of 64 hex characters/],
+            [`${NODE_KEY.privateKey}ab`, /--private-key must be a private key of 64 hex characters/],
+            [`zz${NODE_KEY.privateKey.slice(2)}`, /--private-key must be a private key of 64 hex characters/],
+            ['0'.repeat(64), /--private-key is not a valid private key/],
+            ['f'.repeat(64), /--private-key is not a valid private key/]
+        ];
+        for (const [key, message] of malformed) {
+            reset();
+            await contractCallSendCmd.handler([...call, '--private-key', key, '--yes']);
+            assert.equal(errors.length, 1);
+            assert.match(errors[0], message);
+            assert.equal([...lines, ...errors].join('\n').includes(key), false);
+            assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+        }
+
+        // The option without a value
+        reset();
+        await contractCallSendCmd.handler([...call, '--yes', '--private-key']);
+        assert.match(errors.join('\n'), /--private-key must be a private key of 64 hex characters/);
+        assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+        assert.equal(output(), '');
     });
 });

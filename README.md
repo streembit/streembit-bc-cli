@@ -107,6 +107,7 @@ means the same thing in both.
 | `getbalance` | the total SBRIT of the wallet's tracked addresses |
 | `getnewaddress [label]` | the next unused address of account 0 |
 | `validateaddress <address>` | `isvalid`, `address`, `iscontract`; opens no wallet and contacts no server |
+| `getaddress <public key>` | the address of a compressed public key (66 hex characters); opens no wallet and contacts no server |
 | `getwalletinfo` | what the wallet file says about itself; no password needed |
 | `setlabel <address> <label>` | label a wallet address; an empty label removes it |
 | `sendtoaddress <to> <amount> [SBRIT] [--from <address>] [--yes]` | send from account 0, address 0, or from `--from` |
@@ -142,14 +143,16 @@ means the same thing in both.
 
 | Command | What it does |
 |---|---|
-| `getcontract <contract_address>` | `cid`, `codehash`, `sandboxhash`, `location` of the contract's active version |
-| `contract-call-send --contract <address> --method <name> [--from <address>] [--data <json\|file>] [--amount <n>] [--yes]` | review, confirm, sign and submit a contract call |
+| `getcontract <contract_address\|contract_name>` | `cid`, `codehash`, `sandboxhash`, `location` of the contract's active version; `cid` is the contract's address. The contract is given by its address or by its name, for example `validator_v1`, `accountable_node_v1` or `governance_v1` |
+| `contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <hex>] [--data <json\|file>] [--amount <n>] [--yes]` | review, confirm, sign and submit a contract call, from a wallet address or signed with a private key; see Signing a contract call with a node key below |
 
 `getnode` and `getvalidator` read the records from the mirror's cell route, `/api/v1/cell`, and need a mirror
-that serves the cells under `acnode/` and `validator/`.
+that serves the cells under `acnode/` and `validator/`. `getcontract <contract_name>` reads the contract's
+address from the same route and needs a mirror that serves the cells under `contract/name/`.
 
 The contract metadata is read from the mirror, as every read: `getcontract` and `contract-call-send` need a
-mirror that serves `/api/v1/contracts/:cid`.
+mirror that serves `/api/v1/contracts/:cid`. `contract-call-send --contract` takes an address only: for a
+contract known by its name, pass the `cid` that `getcontract <contract_name>` printed.
 
 **Multisig commands.** A contract call that needs several signatures is parked at the Accountable Node, which
 collects the signatures and submits the transaction when the threshold is reached.
@@ -252,6 +255,48 @@ The answer is JSON on stdout, the same in the shell and as a single command:
 | `The faucet is empty ...` | the node's own address cannot pay now; try again later |
 | `The node API at <url> did not answer ...` | the node at `NODE_URL` is not reachable |
 | `Invalid address ...` | not a Streembit user address; refused before any request |
+
+## Signing a contract call with a node key
+
+Three contract methods must be sent by a node's own registered key, which is in no wallet file:
+
+| Method | The sender must be |
+|---|---|
+| `register` of `validator_v1` | the key given as `signing_pubkey` |
+| `register` of `accountable_node_v1` | one of the keys given in `publicKeys` |
+| `approve` of `validator_v1` | the key of the ACTIVE Accountable Node |
+
+`contract-call-send --private-key <hex>` signs the call with the given private key, 64 hex characters. The
+sender is the address of that key. The wallet file is not opened and no password is asked. When `--from` is
+given as well it must be that address, otherwise the command stops. The review shows the address and the line
+`Signing key: --private-key`. Everything else is as without the option: the balance, the sequence and the
+contract are read from the mirror, the fee is checked, and `--yes` skips the review and the confirmation. The
+key is never printed.
+
+Supply the key from a shell variable that is read without echo, so that it is not kept in the shell history:
+
+```bash
+IFS= read -rs -p 'Private key: ' KEY
+printf '\n'
+streembit-cli contract-call-send ... --private-key "$KEY"
+unset KEY
+```
+
+A validator's registration and approval, from the node's public key to the active validator:
+
+```bash
+streembit-cli getaddress <public key>             # the address of the node key
+streembit-cli faucet <address>                    # on a test network: SBRIT for the fee
+streembit-cli getcontract validator_v1            # cid is the validator contract's address
+streembit-cli contract-call-send --contract <validator contract address> --method register --private-key "$VALIDATOR_KEY" --data '{"validatorId":"validator3","signing_pubkey":"<public key>","endpoint":"<address>"}'
+streembit-cli contract-call-send --contract <validator contract address> --method approve --private-key "$NODE_KEY" --data '{"validator_id":"validator3"}'
+streembit-cli getvalidator validator3
+```
+
+The two calls are signed with different keys, each read into its own variable as shown above: `register` with
+the validator's key, here `VALIDATOR_KEY`, by the applicant, and `approve` with the Accountable Node's key, here
+`NODE_KEY`, by the operator of the Accountable Node. An Accountable Node's application is sent the same way,
+with `register` to the address `getcontract accountable_node_v1` prints.
 
 ## Known issues
 
