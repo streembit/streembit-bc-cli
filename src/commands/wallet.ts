@@ -11,12 +11,12 @@
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
 import { NetworkKnown, setNetwork } from '../config';
-import { validatePassword, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, SoftwareSigner, txToString, getPublicKey, createUserAddress } from 'streembit-bc-sdk';
+import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
 import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError } from 'streembit-bc-sdk/api';
 import type { TransactionRecord, WalletTransactionRecord } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
-import type { Transaction } from 'streembit-bc-types';
+import type { Transaction, TxSignParam } from 'streembit-bc-types';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Decimal from 'decimal.js';
@@ -172,8 +172,8 @@ export const walletRestoreCmd: CommandDef = {
             }
 
             const mnemonic = await promptText('Enter your mnemonic phrase: ');
-            if (!mnemonic || mnemonic.split(' ').length < 12) {
-                printError('Invalid mnemonic phrase');
+            if (!validateMnemonic(mnemonic)) {
+                printError('Invalid mnemonic phrase: it must be 24 words of the English BIP-39 word list, in order');
                 return;
             }
 
@@ -245,7 +245,6 @@ export const walletShowCmd: CommandDef = {
             for (let i = 0; i < addressCount; i++) {
                 const account = wallet.getAccount(accountIndex, i);
                 printLine(`[${i}] Address: ${account.address}`);
-                printLine(`    Path: ${account.path}`);
             }
 
             printLine('='.repeat(80));
@@ -303,16 +302,16 @@ export const walletAddressesCmd: CommandDef = {
             }
 
             printLine('\nTracked Addresses:');
-            printLine('='.repeat(100));
-            printLine('Acct  Idx  Address                                    Label               Path');
-            printLine('-'.repeat(100));
+            printLine('='.repeat(84));
+            printLine(`Acct  Idx  ${'Address'.padEnd(52)}  Label`);
+            printLine('-'.repeat(84));
 
             for (const entry of addresses) {
                 const labelText = entry.label ?? '-';
-                printLine(`${entry.accountIndex.toString().padStart(4)}  ${entry.addressIndex.toString().padStart(3)}  ${entry.address.padEnd(42)}  ${labelText.padEnd(18)}  ${entry.path}`);
+                printLine(`${entry.accountIndex.toString().padStart(4)}  ${entry.addressIndex.toString().padStart(3)}  ${entry.address.padEnd(52)}  ${labelText}`);
             }
 
-            printLine('='.repeat(100));
+            printLine('='.repeat(84));
         } catch (error) {
             printError(`Failed to list addresses: ${toErrorMessage(error)}`);
         }
@@ -343,7 +342,6 @@ export const walletNewAddressCmd: CommandDef = {
             printLine('='.repeat(60));
             printLine(`Address:  ${result.address}`);
             printLine(`Index:    ${result.index}`);
-            printLine(`Path:     ${result.path}`);
             printLine(`Account:  ${result.accountIndex}`);
             if (result.label) {
                 printLine(`Label:    ${result.label}`);
@@ -357,18 +355,12 @@ export const walletNewAddressCmd: CommandDef = {
 };
 
 /**
- * Sign the transaction with the sender's key and return the JSON the node receives; the signer is disposed with the call.
+ * Sign the transaction with the sender's key pair and return the JSON the node receives.
  * The submission, and the second one with the sequence the node names when the mirror was behind, is the SDK's
  * submitWithSequenceRetry: it calls this for each sequence it submits.
  */
-async function signedJson(tx: Transaction, privateKey: string): Promise<string> {
-    const signer = new SoftwareSigner(privateKey);
-    try {
-        await signTransaction(tx, [signer]);
-    } finally {
-        signer.dispose();
-    }
-    return txToString(tx);
+async function signedJson(tx: Transaction, signer: TxSignParam): Promise<string> {
+    return txToString(await signTransaction(tx, [signer]));
 }
 
 /**
@@ -376,8 +368,7 @@ async function signedJson(tx: Transaction, privateKey: string): Promise<string> 
  *   sendtoaddress <to> <amount> [SBRIT] [--from <address>]   the Bitcoin CLI's form, as the specification writes it;
  *                                                            the sender is account 0, address 0 unless --from names another
  *   sendtoaddress <from> <to> <asset> <amount>               the node CLI's form
- * The sender must be an address of this wallet; its key is derived for the signature and disposed with the
- * signer. The chain status, the balance and the sequence are read from the mirror; the node receives the
+ * The sender must be an address of this wallet; its key pair is derived for the signature. The chain status, the balance and the sequence are read from the mirror; the node receives the
  * signed transaction only. A mirror that is a block behind gives a sequence the node refuses with the one it
  * expects: the transfer is then signed again with that sequence and submitted once more.
  * With --yes there is no review and no confirmation and the answer is the transaction id alone, as the
@@ -468,8 +459,7 @@ export const sendToAddressCmd: CommandDef = {
             }
 
             const transfer: TransferParams = { chainId: chain.chainId, version: chain.version, from, to, amount, asset: AssetId.SBRIT, sequence: info.sequence + 1 };
-            const senderKey = sender.privateKey;
-            const result = await submitWithSequenceRetry(transfer.sequence, sequence => signedJson(buildTransferTx({ ...transfer, sequence }), senderKey));
+            const result = await submitWithSequenceRetry(transfer.sequence, sequence => signedJson(buildTransferTx({ ...transfer, sequence }), sender));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);
             }
@@ -495,7 +485,7 @@ export function formatTransactionRow(tx: TransactionRecord, own: string): string
     const direction = tx.method ? `call ${tx.method}` : sent ? 'sent' : 'received';
     const counterparty = sent ? tx.to : tx.from;
     const time = tx.timestamp ? new Date(tx.timestamp).toISOString().replace('T', ' ').slice(0, 19) : '';
-    return `${time.padEnd(19)}  ${direction.padEnd(14)} ${counterparty.padEnd(36)} ${tx.amount.padStart(14)}  ${tx.txid}`;
+    return `${time.padEnd(19)}  ${direction.padEnd(14)} ${counterparty.padEnd(52)} ${tx.amount.padStart(14)}  ${tx.txid}`;
 }
 
 /** One entry of listtransactions, with the Bitcoin CLI's field names: one thing a transaction did to one address of the wallet */
@@ -641,13 +631,13 @@ export const walletTransactionsCmd: CommandDef = {
             }
 
             printLine(`\nTransactions of ${account.address}, newest first:`);
-            printLine('='.repeat(140));
-            printLine(`${'Time (UTC)'.padEnd(19)}  ${'Direction'.padEnd(14)} ${'Counterparty'.padEnd(36)} ${'Amount'.padStart(14)}  Transaction ID`);
-            printLine('-'.repeat(140));
+            printLine('='.repeat(156));
+            printLine(`${'Time (UTC)'.padEnd(19)}  ${'Direction'.padEnd(14)} ${'Counterparty'.padEnd(52)} ${'Amount'.padStart(14)}  Transaction ID`);
+            printLine('-'.repeat(156));
             for (const tx of transactions) {
                 printLine(formatTransactionRow(tx, account.address));
             }
-            printLine('='.repeat(140));
+            printLine('='.repeat(156));
 
         } catch (error) {
             printError(`Failed to list transactions: ${describeApiError(error)}`);
@@ -1171,24 +1161,32 @@ export function readCallData(dataInput: string): Record<string, unknown> | null 
 }
 
 /**
- * The sender of a contract call signed with --private-key: the key in lower case and its address, both derived
- * with the SDK. The key is never printed, in an error neither.
- * @returns The key and its address, or null after the error is printed
+ * The key pair of a secret string, the one string a person keeps a private key in: it begins with S and carries
+ * its scheme. It is the value of --private-key and of the variable --key-env names, read here once with the SDK.
+ * @returns The key pair, or null when the text is not a secret string. The caller prints the error; the cause is not printed, so that nothing of a key reaches the output
  */
-function privateKeySender(privateKey: string): { privateKey: string; address: string } | null {
-    // An option given without a value is read as 'true', which fails this check as any other malformed key
-    if (!/^[0-9a-fA-F]{64}$/.test(privateKey)) {
-        printError('--private-key must be a private key of 64 hex characters');
-        return null;
-    }
+export function secretKeyPair(text: string): TxSignParam | null {
     try {
-        const key = privateKey.toLowerCase();
-        return { privateKey: key, address: createUserAddress(getPublicKey(key)) };
+        const secret = decodeSecret(text);
+        return keyPairOf(secret.keysecret, secret.scheme);
     } catch {
-        // The 64 hex characters are not a key of the curve; the cause is not printed, it could quote the key
-        printError('--private-key is not a valid private key');
         return null;
     }
+}
+
+/**
+ * The sender of a contract call signed with --private-key: the key pair of the secret string and its address, both
+ * from the SDK. The key is never printed, in an error neither.
+ * @returns The key pair and its address, or null after the error is printed
+ */
+function privateKeySender(privateKey: string): { keyPair: TxSignParam; address: string } | null {
+    // An option given without a value is read as 'true', which is refused as any other text that is not a secret string
+    const keyPair = secretKeyPair(privateKey);
+    if (!keyPair) {
+        printError('--private-key must be the secret string of a private key, which begins with S');
+        return null;
+    }
+    return { keyPair, address: createUserAddress(keyPair) };
 }
 
 /**
@@ -1196,12 +1194,12 @@ function privateKeySender(privateKey: string): { privateKey: string; address: st
  * the Accountable Node. The chain status, the balance, the sequence and the contract's hashes are read from the
  * mirror. --data is a JSON object or a file that holds one; a method without
  * parameters needs none. The sender is account 0, address 0 unless --from names another wallet address.
- * With --private-key the call is signed with that key instead, a key that is in no wallet, such as the registered
+ * With --private-key the call is signed with the key of that secret string instead, a key that is in no wallet, such as the registered
  * key of a node: the sender is the key's address, the wallet file is not opened and no password is asked; --from,
  * when given as well, must be that address.
  * The review, the confirmation, --yes and the retry on a refused sequence are those of sendtoaddress.
  */
-const CALL_USAGE = 'contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <hex>] [--data <json|file>] [--amount <n>] [--yes]';
+const CALL_USAGE = 'contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <secret>] [--data <json|file>] [--amount <n>] [--yes]';
 
 export const contractCallSendCmd: CommandDef = {
     name: 'contract-call-send',
@@ -1248,7 +1246,7 @@ export const contractCallSendCmd: CommandDef = {
                 data = parsed;
             }
 
-            let senderKey: string;
+            let senderKey: TxSignParam;
             if (privateKey !== undefined) {
                 // Signed with the given key: the sender is its address, and the wallet is not opened
                 const keySender = privateKeySender(privateKey);
@@ -1258,7 +1256,7 @@ export const contractCallSendCmd: CommandDef = {
                     return;
                 }
                 from = keySender.address;
-                senderKey = keySender.privateKey;
+                senderKey = keySender.keyPair;
             } else {
                 const wallet = await openWallet();
                 if (!wallet) return;
@@ -1271,7 +1269,7 @@ export const contractCallSendCmd: CommandDef = {
                     printError(`Address ${from} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
                     return;
                 }
-                senderKey = sender.privateKey;
+                senderKey = sender;
             }
 
             const chain = await fetchStatus();
@@ -1421,7 +1419,8 @@ export const validateAddressCmd: CommandDef = {
 
 /**
  * getaddress: the address of a public key, for example of a node's registered key, which is in no wallet; the
- * address is what faucet and addressbalance take. The key is a compressed public key. No wallet and no network.
+ * address is what faucet and addressbalance take. The key is given as its public key string, which begins with P
+ * and carries its scheme; the SDK reads it and refuses a string that is cut off or changed. No wallet and no network.
  */
 export const getAddressCmd: CommandDef = {
     name: 'getaddress',
@@ -1434,11 +1433,7 @@ export const getAddressCmd: CommandDef = {
                 printError('Usage: getaddress <public key>');
                 return;
             }
-            if (!/^0[23][0-9a-fA-F]{64}$/.test(positional[0])) {
-                printError('The public key must be a compressed public key: 66 hex characters that start with 02 or 03');
-                return;
-            }
-            printLine(createUserAddress(positional[0].toLowerCase()));
+            printLine(createUserAddress(decodePublicKey(positional[0])));
         } catch (error) {
             printError(`getaddress failed: ${toErrorMessage(error)}`);
         }

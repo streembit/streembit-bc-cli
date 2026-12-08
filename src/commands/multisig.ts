@@ -15,31 +15,32 @@
  *   multisig-watch      poll every 30 seconds and print new requests, new signatures and status changes
  *
  * The key is a wallet address (--from, account 0 address 0 when left out) or --key-env <NAME>, an environment
- * variable that holds a private key in hex: a key that is in no wallet, such as the second registered key of an
- * Accountable Node. A transaction carries at most 3 signatures in Phase 1.
+ * variable that holds the secret string of a private key: a key that is in no wallet, such as the second registered
+ * key of an Accountable Node. A public key is an object with its scheme: keys are compared with the SDK's
+ * samePublicKey and printed as their public key string. A transaction carries at most 3 signatures in Phase 1.
  */
 
 import { CommandDef, shellRunning } from '../cli/shell';
-import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, SoftwareSigner, decodeDeterministicJSON, hexToBytes } from 'streembit-bc-sdk';
+import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes } from 'streembit-bc-sdk';
 import { fetchStatus, fetchAccount, fetchContract, createMultisigRequest, fetchMultisigRequests, fetchMultisigRequest, sendMultisigSignature, submitMultisigRequest } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation } from 'streembit-bc-types';
-import type { PendingMultisigTx, PendingMultisigStatus, MultisigSubmission } from 'streembit-bc-types';
+import type { PendingMultisigTx, PendingMultisigStatus, MultisigSubmission, SignerPublicKey, TxSignParam } from 'streembit-bc-types';
 import Decimal from 'decimal.js';
 import { parseArgs } from '../cli/args';
 import { hasTerminal, promptConfirm } from '../cli/input';
 import { printLine, printNote, printError } from '../cli/output';
-import { openWallet, describeApiError, readCallData } from './wallet';
+import { openWallet, describeApiError, readCallData, secretKeyPair } from './wallet';
 
 const KEY_OPTIONS = '[--from <address> | --key-env <NAME>]';
 const MULTISIG_STATUSES: readonly string[] = ['pending', 'submitted', 'expired', 'stale'] satisfies PendingMultisigStatus[];
 const RECORD_ID_PATTERN = /^[0-9a-fA-F]{64}$/;
 
 /**
- * The signer of a multisig command: the key in the environment variable --key-env names, or the key of a wallet
- * address, --from or account 0 address 0. The caller disposes it when the command is done.
- * @returns The signer, or null after the error is printed
+ * The signer of a multisig command, a key pair: the key of the secret string in the environment variable --key-env
+ * names, or the key of a wallet address, --from or account 0 address 0.
+ * @returns The key pair, or null after the error is printed
  */
-async function multisigSigner(options: Map<string, string>): Promise<SoftwareSigner | null> {
+async function multisigSigner(options: Map<string, string>): Promise<TxSignParam | null> {
     const keyEnv = options.get('key-env');
     const from = options.get('from');
     if (keyEnv !== undefined && from !== undefined) {
@@ -49,19 +50,20 @@ async function multisigSigner(options: Map<string, string>): Promise<SoftwareSig
     if (keyEnv !== undefined) {
         // An option given without a value is read as 'true': --key-env needs the name of the variable
         if (keyEnv === 'true') {
-            printError('--key-env needs the name of the environment variable that holds the private key');
+            printError('--key-env needs the name of the environment variable that holds the secret string of the private key');
             return null;
         }
-        const privateKey = process.env[keyEnv];
-        if (!privateKey) {
+        const secret = process.env[keyEnv];
+        if (!secret) {
             printError(`Environment variable ${keyEnv} is not set`);
             return null;
         }
-        if (!/^[0-9a-fA-F]{64}$/.test(privateKey)) {
-            printError(`Environment variable ${keyEnv} must hold a private key of 64 hex characters`);
+        const keyPair = secretKeyPair(secret);
+        if (!keyPair) {
+            printError(`Environment variable ${keyEnv} must hold the secret string of a private key, which begins with S`);
             return null;
         }
-        return new SoftwareSigner(privateKey.toLowerCase());
+        return keyPair;
     }
 
     if (from !== undefined && !validateAddress(from)) {
@@ -76,7 +78,7 @@ async function multisigSigner(options: Map<string, string>): Promise<SoftwareSig
         printError(`Address ${address} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
         return null;
     }
-    return new SoftwareSigner(account.privateKey);
+    return account;
 }
 
 /** The --id option of a command: the id of a request, 64 hex characters; null after the error is printed */
@@ -116,8 +118,8 @@ function printMultisigRecord(record: PendingMultisigTx, full: boolean): void {
         printLine(`Parameters: ${decodeCallData(record.unsignedTx.data)}`);
         printLine('Authorised signers:');
         for (const signer of record.authorizedSigners) {
-            const signed = record.signatures.find(s => s.publickey === signer);
-            printLine(`  ${signer} ${signed ? `signed at ${new Date(signed.receivedAt).toISOString()}` : 'not signed'}`);
+            const signed = record.signatures.find(s => samePublicKey(s, signer));
+            printLine(`  ${encodePublicKey(signer)} ${signed ? `signed at ${new Date(signed.receivedAt).toISOString()}` : 'not signed'}`);
         }
     }
 }
@@ -148,7 +150,6 @@ export const multisigRequestCmd: CommandDef = {
     summary: 'Park a contract call that needs several signatures, signed as its sender',
     usage: REQUEST_USAGE,
     handler: async (args: string[]) => {
-        let signer: SoftwareSigner | null = null;
         try {
             const yes = args.includes('--yes');
             const { options } = parseArgs(args.filter(arg => arg !== '--yes'));
@@ -166,9 +167,9 @@ export const multisigRequestCmd: CommandDef = {
             const data = readCallData(dataInput);
             if (!data) return;
 
-            signer = await multisigSigner(options);
+            const signer = await multisigSigner(options);
             if (!signer) return;
-            const from = signer.address;
+            const from = createUserAddress(signer);
 
             const chain = await fetchStatus();
             const info = await fetchAccount(from);
@@ -186,7 +187,7 @@ export const multisigRequestCmd: CommandDef = {
                 printLine('\nMultisig request review:');
                 printLine('='.repeat(60));
                 printLine(`From:       ${from}`);
-                printLine(`Signer key: ${signer.publicKey}`);
+                printLine(`Signer key: ${encodePublicKey(signer)}`);
                 printLine(`Contract:   ${contract}`);
                 printLine(`Method:     ${method}`);
                 printLine(`Data:       ${JSON.stringify(data)}`);
@@ -227,8 +228,6 @@ export const multisigRequestCmd: CommandDef = {
             }
         } catch (error) {
             printError(`multisig-request failed: ${describeApiError(error)}`);
-        } finally {
-            signer?.dispose();
         }
     }
 };
@@ -241,7 +240,6 @@ export const multisigPendingCmd: CommandDef = {
     summary: 'List the multisig requests in which the key is an authorised signer',
     usage: PENDING_USAGE,
     handler: async (args: string[]) => {
-        let signer: SoftwareSigner | null = null;
         try {
             const { options } = parseArgs(args);
             const status = options.get('status') ?? 'pending';
@@ -249,23 +247,22 @@ export const multisigPendingCmd: CommandDef = {
                 printError(`Usage: ${PENDING_USAGE}`);
                 return;
             }
-            signer = await multisigSigner(options);
+            const signer = await multisigSigner(options);
             if (!signer) return;
+            const publicKey = encodePublicKey(signer);
 
-            const records = await fetchMultisigRequests(signer.publicKey, status as PendingMultisigStatus);
+            const records = await fetchMultisigRequests(signer, status as PendingMultisigStatus);
             if (records.length === 0) {
-                printLine(`No ${status} multisig requests for the key ${signer.publicKey}`);
+                printLine(`No ${status} multisig requests for the key ${publicKey}`);
                 return;
             }
-            printLine(`${records.length} ${status} multisig request(s) for the key ${signer.publicKey}:`);
+            printLine(`${records.length} ${status} multisig request(s) for the key ${publicKey}:`);
             for (const record of records) {
                 printLine('');
                 printMultisigRecord(record, false);
             }
         } catch (error) {
             printError(`multisig-pending failed: ${describeApiError(error)}`);
-        } finally {
-            signer?.dispose();
         }
     }
 };
@@ -301,15 +298,14 @@ export const multisigSignCmd: CommandDef = {
     summary: 'Sign a multisig request and upload the signature',
     usage: SIGN_USAGE,
     handler: async (args: string[]) => {
-        let signer: SoftwareSigner | null = null;
         try {
             const yes = args.includes('--yes');
             const { options } = parseArgs(args.filter(arg => arg !== '--yes'));
             const id = recordIdOption(options, SIGN_USAGE);
             if (!id) return;
-            signer = await multisigSigner(options);
+            const signer = await multisigSigner(options);
             if (!signer) return;
-            const publicKey = signer.publicKey;
+            const publicKey = encodePublicKey(signer);
 
             const record = await fetchMultisigRequest(id);
             printMultisigRecord(record, true);
@@ -323,11 +319,11 @@ export const multisigSignCmd: CommandDef = {
                 printError(`The request is ${record.status}: signatures are no longer accepted`);
                 return;
             }
-            if (!record.authorizedSigners.includes(publicKey)) {
+            if (!record.authorizedSigners.some(authorised => samePublicKey(authorised, signer))) {
                 printError(`The key ${publicKey} is not an authorised signer of this request`);
                 return;
             }
-            if (record.signatures.some(s => s.publickey === publicKey)) {
+            if (record.signatures.some(s => samePublicKey(s, signer))) {
                 printError(`The key ${publicKey} has already signed this request`);
                 return;
             }
@@ -351,8 +347,6 @@ export const multisigSignCmd: CommandDef = {
             }
         } catch (error) {
             printError(`multisig-sign failed: ${describeApiError(error)}`);
-        } finally {
-            signer?.dispose();
         }
     }
 };
@@ -390,7 +384,7 @@ interface WatchedRequest {
 }
 
 let watchTimer: NodeJS.Timeout | null = null;
-let watchKey = '';
+let watchKey: SignerPublicKey | null = null;
 let watchLastError = '';
 const watchKnown = new Map<string, WatchedRequest>();
 
@@ -418,6 +412,7 @@ function watchChanges(records: PendingMultisigTx[]): string[] {
 }
 
 async function watchTick(): Promise<void> {
+    if (!watchKey) return;
     try {
         const records = await fetchMultisigRequests(watchKey);
         watchLastError = '';
@@ -448,7 +443,7 @@ const WATCH_USAGE = `multisig-watch [--stop] ${KEY_OPTIONS}`;
 /**
  * multisig-watch: poll the requests of the key every 30 seconds and print new requests, new signatures and status
  * changes. In the shell it runs in the background until multisig-watch --stop; run as a single command it runs
- * until Ctrl+C. Only the public key is kept for the polling, the signer is disposed at once.
+ * until Ctrl+C. Only the public key is kept for the polling, as the object the SDK takes, without the secret.
  */
 export const multisigWatchCmd: CommandDef = {
     name: 'multisig-watch',
@@ -467,11 +462,10 @@ export const multisigWatchCmd: CommandDef = {
 
             const signer = await multisigSigner(options);
             if (!signer) return;
-            const publicKey = signer.publicKey;
-            signer.dispose();
+            const publicKey = encodePublicKey(signer);
 
             stopWatch();
-            watchKey = publicKey;
+            watchKey = { keysource: signer.keysource, publickey: signer.publickey, scheme: signer.scheme };
 
             // The first poll reports the pending requests, the later ones the changes
             await watchTick();

@@ -16,8 +16,9 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'streembit-cli-commands-')
 process.env.WALLET_DATA_DIR = tempDir;
 
 import { configureApi, configureReadApi } from 'streembit-bc-sdk/api';
-import { deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, generateKeyPair, validateAddress } from 'streembit-bc-sdk';
-import { NSkey } from 'streembit-bc-types';
+import { deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, createKeyPair, encodePublicKey, encodeSecret, validateAddress, validateTransactionSignatures, validateTransactionAddressOwnership } from 'streembit-bc-sdk';
+import { NSkey, SCHEME_SECP256K1 } from 'streembit-bc-types';
+import type { Transaction } from 'streembit-bc-types';
 import { HDWallet } from '../src/wallet';
 import { setNetwork } from '../src/config';
 import { PassThrough } from 'node:stream';
@@ -25,16 +26,20 @@ import { splitArgs, registerCommand, clearCommands, startRepl, askShell } from '
 import { promptConfirm, promptPassword } from '../src/cli/input';
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
-import { faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
-const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+/** The BIP-39 test phrase of 24 words */
+const MNEMONIC = `${'abandon '.repeat(23)}art`;
 const PASSWORD = 'Wallet-File#2026';
-const ADDRESS0 = deriveFromSeed(seedFromMnemonic(MNEMONIC), 0, 0).address;
-const OTHER = createUserAddress(generateKeyPair().publicKey);
-const CONTRACT = createContractAddress('dist/node/smart-contracts/demo.js', generateKeyPair().publicKey, 1337);
-// A key that is in no wallet, as the registered key of a node, with its address; the mirror gives the address a balance
-const NODE_KEY = generateKeyPair();
-const NODE_KEY_ADDRESS = createUserAddress(NODE_KEY.publicKey);
+const ADDRESS0 = deriveFromSeed(seedFromMnemonic(MNEMONIC), SCHEME_SECP256K1, 0, 0).address;
+const OTHER = createUserAddress(createKeyPair(SCHEME_SECP256K1));
+const CONTRACT = createContractAddress('dist/node/smart-contracts/demo.js', createKeyPair(SCHEME_SECP256K1), 1337);
+// A key that is in no wallet, as the registered key of a node, with its address; the mirror gives the address a balance.
+// A person handles it as two strings: the public key string (P...) and the secret string (S...)
+const NODE_KEY = createKeyPair(SCHEME_SECP256K1);
+const NODE_KEY_ADDRESS = createUserAddress(NODE_KEY);
+const NODE_PUBLIC = encodePublicKey(NODE_KEY);
+const NODE_SECRET = encodeSecret(NODE_KEY);
 // The cells of the fake mirror: a contract registered by name, and a name cell that holds no contract address
 const CONTRACT_NAME = 'validator_v1';
 const BROKEN_NAME = 'broken_v1';
@@ -52,6 +57,13 @@ type FaucetAnswer = 'included' | 'pending' | 'mainnet' | 'validator' | 'funded' 
 let faucetAnswer: FaucetAnswer = 'included';
 let faucetBodies: string[] = [];
 const FAUCET_TXID = 'd'.repeat(64);
+// The wallet history of the fake mirror: the page each cursor answers ('first' without one), the bodies of the
+// queries it received, and whether it answers with an error
+type HistoryPage = { transactions: Array<Record<string, unknown>>; next: string | null };
+type HistoryQuery = { addresses: string[]; limit: number; before?: string };
+let historyPages: Record<string, HistoryPage> = {};
+let historyQueries: HistoryQuery[] = [];
+let historyFails = false;
 let lines: string[] = [];
 let errors: string[] = [];
 const originalLog = console.log;
@@ -64,6 +76,20 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
         res.writeHead(status, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(body));
     };
+    // The history of a whole wallet: a read sent as a POST, answered a page at a time by the cursor in before
+    if (req.method === 'POST' && url === '/api/v1/transactions/query') {
+        let text = '';
+        req.on('data', chunk => { text += chunk; });
+        req.on('end', () => {
+            const query = JSON.parse(text) as HistoryQuery;
+            historyQueries.push(query);
+            if (historyFails) return reply(500, { error: 'ERR_INTERNAL', message: 'The mirror database is not available' });
+            const page = historyPages[query.before ?? 'first'];
+            if (!page) return reply(400, { error: 'ERR_INVALID_PARAMS', message: `Unknown cursor ${query.before}` });
+            reply(200, { ...page, height: 42 });
+        });
+        return;
+    }
     if (url === '/api/v1/status') return reply(200, { chainId: 1337, version: 1, network: mirrorNetwork, height: 42, tip: 'ab'.repeat(32) });
     if (url === `/api/v1/accounts/${ADDRESS0}`) return reply(200, { address: ADDRESS0, balance: '2', sequence: 1 });
     if (url === `/api/v1/accounts/${NODE_KEY_ADDRESS}`) return reply(200, { address: NODE_KEY_ADDRESS, balance: '2', sequence: 1 });
@@ -154,6 +180,7 @@ describe('Wallet commands', () => {
         submitted = [];
         mirrorRequests = [];
         faucetBodies = [];
+        historyQueries = [];
     }
 
     /**
@@ -571,26 +598,29 @@ describe('Wallet commands', () => {
         assert.equal(submitted.length, 0);
     });
 
-    it('getaddress prints the address of a compressed public key and refuses anything else, with no request', async () => {
+    it('getaddress prints the address of a public key string and refuses anything else, with no request', async () => {
         assert.equal(walletCommands.includes(getAddressCmd), true);
         reset();
-        await getAddressCmd.handler([NODE_KEY.publicKey]);
+        await getAddressCmd.handler([NODE_PUBLIC]);
         assert.equal(output(), NODE_KEY_ADDRESS);
         assert.deepEqual(errors, []);
-        reset();
-        await getAddressCmd.handler([NODE_KEY.publicKey.toUpperCase()]);
-        assert.equal(output(), NODE_KEY_ADDRESS);
-        for (const bad of [`04${'a'.repeat(64)}`, NODE_KEY.publicKey.slice(2), `${NODE_KEY.publicKey}00`, `zz${NODE_KEY.publicKey.slice(2)}`, NODE_KEY_ADDRESS]) {
+        // A hex key of the earlier format, a cut, a changed or a lower-cased string, an address: none is a public key string
+        for (const bad of [`02${'a'.repeat(64)}`, NODE_PUBLIC.slice(0, -1), `${NODE_PUBLIC.slice(0, -1)}${NODE_PUBLIC.endsWith('A') ? 'B' : 'A'}`, NODE_PUBLIC.toLowerCase(), NODE_KEY_ADDRESS]) {
             reset();
             await getAddressCmd.handler([bad]);
-            assert.match(errors.join('\n'), /The public key must be a compressed public key: 66 hex characters that start with 02 or 03/);
+            assert.match(errors.join('\n'), /getaddress failed: Not a public key string/);
             assert.equal(output(), '');
         }
+        // A secret string given by mistake is refused, and nothing of it is printed
+        reset();
+        await getAddressCmd.handler([NODE_SECRET]);
+        assert.match(errors.join('\n'), /getaddress failed: Not a public key string/);
+        assert.equal([...lines, ...errors].join('\n').includes(NODE_SECRET), false);
         reset();
         await getAddressCmd.handler([]);
         assert.match(errors.join('\n'), /Usage: getaddress <public key>/);
         reset();
-        await getAddressCmd.handler([NODE_KEY.publicKey, NODE_KEY.publicKey]);
+        await getAddressCmd.handler([NODE_PUBLIC, NODE_PUBLIC]);
         assert.match(errors.join('\n'), /Usage: getaddress <public key>/);
         assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
     });
@@ -620,7 +650,8 @@ describe('Wallet commands', () => {
     });
 
     it('contract-call-send --private-key signs with the given key from its address and does not open the wallet', async () => {
-        const call = ['--contract', CONTRACT, '--method', 'register', '--data', `{"validatorId":"validator3","signing_pubkey":"${NODE_KEY.publicKey}"}`];
+        // validator_v1 takes signing_pubkey as the public key string; --data is passed to the call unchanged
+        const call = ['--contract', CONTRACT, '--method', 'register', '--data', JSON.stringify({ validatorId: 'validator3', signing_pubkey: NODE_PUBLIC })];
         // The wallet session is closed and no password is configured: with no terminal, a command that opens the wallet fails
         const configuredPassword = process.env.WALLET_PASSWORD;
         delete process.env.WALLET_PASSWORD;
@@ -632,7 +663,7 @@ describe('Wallet commands', () => {
             assert.equal(submitted.length, 0);
 
             reset();
-            await contractCallSendCmd.handler([...call, '--private-key', NODE_KEY.privateKey, '--yes']);
+            await contractCallSendCmd.handler([...call, '--private-key', NODE_SECRET, '--yes']);
             assert.equal(output(), SUBMITTED_TXID);
             assert.match(errors.join('\n'), /sent again with sequence 3/);
             assert.equal(HDWallet.isAuthenticated(), false);
@@ -643,23 +674,28 @@ describe('Wallet commands', () => {
             assert.equal(submitted[0].to, CONTRACT);
             assert.equal(submitted[0].method, 'register');
             assert.equal(submitted[0].sequence, 3);
-            assert.ok(JSON.stringify(submitted[0].signature).includes(NODE_KEY.publicKey));
+            // Signed with the key: the signature verifies, as the node checks it, and its key owns the sender address
+            const signed = submitted[0] as unknown as Transaction;
+            assert.deepEqual(validateTransactionSignatures(signed), { valid: true });
+            assert.equal(validateTransactionAddressOwnership(signed), true);
+            assert.deepEqual(signed.signature.map(sig => sig.publickey), [NODE_KEY.publickey]);
             // The status, the sender's account and the contract are read from the mirror, as without the option
             assert.deepEqual(mirrorRequests, ['GET /api/v1/status', `GET /api/v1/accounts/${NODE_KEY_ADDRESS}`, `GET /api/v1/contracts/${CONTRACT}`]);
 
-            // --from that names the address of the key is accepted; the key is taken in upper case as well
+            // --from that names the address of the key is accepted
             reset();
-            await contractCallSendCmd.handler([...call, '--from', NODE_KEY_ADDRESS, '--private-key', NODE_KEY.privateKey.toUpperCase(), '--yes']);
+            await contractCallSendCmd.handler([...call, '--from', NODE_KEY_ADDRESS, '--private-key', NODE_SECRET, '--yes']);
             assert.equal(output(), SUBMITTED_TXID);
             assert.equal(submitted[0].from, NODE_KEY_ADDRESS);
 
             // The review names the derived address and the signing key, and never the key
             reset();
-            await contractCallSendCmd.handler([...call, '--private-key', NODE_KEY.privateKey]);
+            await contractCallSendCmd.handler([...call, '--private-key', NODE_SECRET]);
             assert.ok(lines.includes(`From:     ${NODE_KEY_ADDRESS}`));
             assert.ok(lines.includes('Signing key: --private-key'));
             assert.match(errors.join('\n'), /No terminal to confirm the contract call on/);
-            assert.equal([...lines, ...errors].join('\n').includes(NODE_KEY.privateKey), false);
+            assert.equal([...lines, ...errors].join('\n').includes(NODE_SECRET), false);
+            assert.equal([...lines, ...errors].join('\n').includes(NODE_KEY.keysecret), false);
             assert.equal(submitted.length, 0);
             assert.equal(HDWallet.isAuthenticated(), false);
         } finally {
@@ -671,24 +707,25 @@ describe('Wallet commands', () => {
     it('contract-call-send --private-key stops on another --from and on a malformed key before any request, and never prints the key', async () => {
         const call = ['--contract', CONTRACT, '--method', 'register'];
         reset();
-        await contractCallSendCmd.handler([...call, '--from', ADDRESS0, '--private-key', NODE_KEY.privateKey, '--yes']);
+        await contractCallSendCmd.handler([...call, '--from', ADDRESS0, '--private-key', NODE_SECRET, '--yes']);
         assert.ok(errors.join('\n').includes(`--from ${ADDRESS0} is not the address of the --private-key, which is ${NODE_KEY_ADDRESS}`));
-        assert.equal([...lines, ...errors].join('\n').includes(NODE_KEY.privateKey), false);
+        assert.equal([...lines, ...errors].join('\n').includes(NODE_SECRET), false);
         assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
 
-        // Too short, too long, not hex: not 64 hex characters. Zero and a number above the order of the curve: 64 hex characters that are no key
-        const malformed: Array<[string, RegExp]> = [
-            [NODE_KEY.privateKey.slice(1), /--private-key must be a private key of 64 hex characters/],
-            [`${NODE_KEY.privateKey}ab`, /--private-key must be a private key of 64 hex characters/],
-            [`zz${NODE_KEY.privateKey.slice(2)}`, /--private-key must be a private key of 64 hex characters/],
-            ['0'.repeat(64), /--private-key is not a valid private key/],
-            ['f'.repeat(64), /--private-key is not a valid private key/]
+        // Cut or changed, lower-cased, the bare keysecret without its scheme, the public key string, a hex key of the earlier format: none is a secret string
+        const malformed = [
+            NODE_SECRET.slice(0, -1),
+            `${NODE_SECRET.slice(0, -1)}${NODE_SECRET.endsWith('A') ? 'B' : 'A'}`,
+            NODE_SECRET.toLowerCase(),
+            NODE_KEY.keysecret,
+            NODE_PUBLIC,
+            'ab'.repeat(32)
         ];
-        for (const [key, message] of malformed) {
+        for (const key of malformed) {
             reset();
             await contractCallSendCmd.handler([...call, '--private-key', key, '--yes']);
             assert.equal(errors.length, 1);
-            assert.match(errors[0], message);
+            assert.match(errors[0], /--private-key must be the secret string of a private key, which begins with S/);
             assert.equal([...lines, ...errors].join('\n').includes(key), false);
             assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
         }
@@ -696,8 +733,92 @@ describe('Wallet commands', () => {
         // The option without a value
         reset();
         await contractCallSendCmd.handler([...call, '--yes', '--private-key']);
-        assert.match(errors.join('\n'), /--private-key must be a private key of 64 hex characters/);
+        assert.match(errors.join('\n'), /--private-key must be the secret string of a private key, which begins with S/);
         assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
         assert.equal(output(), '');
+    });
+
+    it('listtransactions prints the history of the whole wallet as JSON: one entry per balance change, the fee split out, oldest first', async () => {
+        // A labelled address of the wallet beside address 0, and every tracked address the history is asked for
+        const wallet = HDWallet.getInstance();
+        const payroll = (await wallet.getNextAddress(0, 'payroll')).address;
+        const tracked = (await wallet.listKnownAddresses()).map(known => known.address);
+        assert.ok(tracked.includes(ADDRESS0) && tracked.includes(payroll));
+
+        const fee = { amount: '0.01', asset: 'SBRIT' };
+        const record = (txid: string, blockCount: number, position: number, fields: Record<string, unknown>): Record<string, unknown> =>
+            ({ txid: txid.repeat(64), asset: 'SBRIT', timestamp: 1760700000000 + blockCount * 1000 + 500, blockCount, position, ...fields });
+        // Newest first, as the mirror answers: three pages of the history, the last one without a next cursor
+        const t5 = record('5', 9, 0, { type: 'contract_call', from: ADDRESS0, to: CONTRACT, amount: '0', method: 'register', fee, balanceChanges: [{ address: ADDRESS0, role: 'sent', change: '-0.01' }] });
+        const t4 = record('4', 8, 1, { type: 'transfer', from: ADDRESS0, to: payroll, amount: '1', fee, balanceChanges: [{ address: ADDRESS0, role: 'sent', change: '-1.01' }, { address: payroll, role: 'received', change: '1' }] });
+        const t3 = record('3', 7, 0, { type: 'contract_call', from: OTHER, to: CONTRACT, amount: '0', method: 'payout', fee, balanceChanges: [{ address: payroll, role: 'contract', change: '2.5' }] });
+        const t2 = record('2', 5, 2, { type: 'transfer', from: ADDRESS0, to: OTHER, amount: '0.5', fee, balanceChanges: [{ address: ADDRESS0, role: 'sent', change: '-0.51' }] });
+        const t1 = record('1', 3, 0, { type: 'transfer', from: OTHER, to: ADDRESS0, amount: '3', fee, balanceChanges: [{ address: ADDRESS0, role: 'received', change: '3' }] });
+        historyPages = { first: { transactions: [t5, t4], next: 'c2' }, c2: { transactions: [t3, t2], next: 'c3' }, c3: { transactions: [t1], next: null } };
+
+        // The entries as the Bitcoin CLI writes them: a send names the destination and carries the fee apart, a receive names the wallet address
+        const common = (txid: string, blockheight: number, blockindex: number, type: string) => ({ blockheight, blockindex, time: 1760700000 + blockheight, txid: txid.repeat(64), type });
+        const e1 = { address: ADDRESS0, category: 'receive', amount: '3.00000000', ...common('1', 3, 0, 'transfer') };
+        const e2 = { address: OTHER, category: 'send', amount: '-0.50000000', fee: '-0.01000000', ...common('2', 5, 2, 'transfer') };
+        // A contract's payment to a wallet address is a receive, with the method of the call
+        const e3 = { address: payroll, category: 'receive', amount: '2.50000000', label: 'payroll', ...common('3', 7, 0, 'contract_call'), method: 'payout' };
+        // A transfer between two addresses of the wallet is a send and a receive, in the mirror's order
+        const e4send = { address: payroll, category: 'send', amount: '-1.00000000', label: 'payroll', fee: '-0.01000000', ...common('4', 8, 1, 'transfer') };
+        const e4receive = { address: payroll, category: 'receive', amount: '1.00000000', label: 'payroll', ...common('4', 8, 1, 'transfer') };
+        // A call that moves no SBRIT is a send of zero for its sender, who paid the fee
+        const e5 = { address: CONTRACT, category: 'send', amount: '0.00000000', fee: '-0.01000000', ...common('5', 9, 0, 'contract_call'), method: 'register' };
+
+        const run = async (args: string[]): Promise<unknown> => {
+            reset();
+            await listTransactionsCmd.handler(args);
+            assert.deepEqual(errors, []);
+            assert.deepEqual(nodeRequests, []);
+            return JSON.parse(output());
+        };
+
+        // Without arguments: the newest ten of every address, here all six, oldest first; every page is read with the cursor of the one before
+        assert.deepEqual(await run([]), [e1, e2, e3, e4send, e4receive, e5]);
+        assert.deepEqual(historyQueries, [{ addresses: tracked, limit: 100 }, { addresses: tracked, limit: 100, before: 'c2' }, { addresses: tracked, limit: 100, before: 'c3' }]);
+        assert.deepEqual(mirrorRequests, ['POST /api/v1/transactions/query', 'POST /api/v1/transactions/query', 'POST /api/v1/transactions/query']);
+
+        // count and skip choose the newest entries; no more pages are read than they need
+        assert.deepEqual(await run(['*', '2']), [e4receive, e5]);
+        assert.equal(historyQueries.length, 1);
+        assert.deepEqual(await run(['*', '2', '1']), [e4send, e4receive]);
+        assert.equal(historyQueries.length, 1);
+        assert.deepEqual(await run(['*', '3', '3']), [e1, e2, e3]);
+        assert.equal(historyQueries.length, 3);
+        assert.deepEqual(await run(['*', '10', '6']), []);
+
+        // A label keeps the entries of its addresses
+        assert.deepEqual(await run(['payroll']), [e3, e4send, e4receive]);
+        assert.deepEqual(await run(['nobody']), []);
+
+        // Arguments that are refused before any request
+        for (const [args, message] of [
+            [['*', '1', '0', 'x'], /Usage: listtransactions \[label\] \[count\] \[skip\]/],
+            [['*', '0'], /count must be a positive integer/],
+            [['*', 'ten'], /count must be a positive integer/],
+            [['*', '1', '-1'], /skip must be zero or a positive integer/],
+            [['*', '1', '1.5'], /skip must be zero or a positive integer/]
+        ] as Array<[string[], RegExp]>) {
+            reset();
+            await listTransactionsCmd.handler(args);
+            assert.match(errors.join('\n'), message);
+            assert.equal(output(), '');
+            assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+        }
+
+        // An error answer of the mirror is reported with its message and code
+        historyFails = true;
+        try {
+            reset();
+            await listTransactionsCmd.handler([]);
+            assert.match(errors.join('\n'), /listtransactions failed: The mirror database is not available \[ERR_INTERNAL\]/);
+            assert.equal(output(), '');
+            assert.deepEqual(nodeRequests, []);
+        } finally {
+            historyFails = false;
+        }
     });
 });

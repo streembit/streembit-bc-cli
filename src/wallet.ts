@@ -1,13 +1,12 @@
 // Streembit HD Wallet, client edition
 //
-// An HD wallet (BIP-39 + BIP-32 + BIP-44) whose keys, addresses, file format and metadata rules come
+// An HD wallet (a BIP-39 phrase of 24 words) whose keys, addresses, file format and metadata rules come
 // from streembit-bc-sdk. This class adds what is specific to the CLI: the wallet file under the data
 // directory, the singleton session, and balances read from the read mirror's public API through the
 // SDK's client. It is the node's wallet/Wallet.ts with the node's storage replaced by the mirror's API.
 //
-// BIP-44 Path: m/44'/19640701'/<account>'/0/<address>
-//   - 19640701: Streembit coin type (unregistered)
-//   - change is always 0 (no change addresses in account model)
+// A key pair belongs to a signature scheme. The wallet derives every key with WALLET_SCHEME, from the account
+// index and the address index; how the scheme derives a secret from the seed is the SDK's rule, not the CLI's.
 //
 
 import {
@@ -15,15 +14,18 @@ import {
     createWalletFile, openWalletFile, changeWalletPassword, validatePassword,
     trackedAccounts, knownAddressIndexes, addressSearchBound, withNextAddress, withAddressLabel, addressLabel
 } from 'streembit-bc-sdk';
-import type { WalletData, WalletMetadata } from 'streembit-bc-sdk';
+import type { WalletData, WalletMetadata, DerivedAccount } from 'streembit-bc-sdk';
 import { fetchAccount } from 'streembit-bc-sdk/api';
 import type { AccountInfo } from 'streembit-bc-sdk/api';
-import { AssetId } from 'streembit-bc-types';
+import { AssetId, SCHEME_SECP256K1 } from 'streembit-bc-types';
 import Decimal from 'decimal.js';
 import { Network, WalletPath } from './config';
 import { logger } from './log';
 import { writeJsonToFile, readJsonFromFile, fileExists, ensureDir, withFileLock, keepReplacedCopy } from './files';
 import * as path from 'node:path';
+
+/** The signature scheme of the wallet's keys: every address of the wallet is derived with it */
+export const WALLET_SCHEME = SCHEME_SECP256K1;
 
 export class HDWallet {
     // Singleton instance
@@ -44,7 +46,7 @@ export class HDWallet {
             // the canonical form, as the wallet file stores it
             this.mnemonic = normalizeMnemonic(mnemonic);
         } else {
-            this.mnemonic = generateMnemonic(); // 12 words
+            this.mnemonic = generateMnemonic(); // 24 words
         }
 
         this.seed = seedFromMnemonic(this.mnemonic, passphrase); // 64 bytes
@@ -146,17 +148,13 @@ export class HDWallet {
         return this.mnemonic;
     }
 
-    getAccount(
-        accountIndex: number = 0,
-        addressIndex: number = 0
-    ): {
-        path: string;
-        privateKey: string;   // hex
-        publicKey: string;    // compressed hex
-        address: string;      // Streembit address (Base58Check with 'S' prefix)
-    } {
+    /**
+     * The key pair of an account and address index, with its address: { keysecret, keysource, publickey, scheme, address }.
+     * The key pair is what signs; its public key is printed with the SDK's encodePublicKey
+     */
+    getAccount(accountIndex: number = 0, addressIndex: number = 0): DerivedAccount {
         try {
-            return deriveFromSeed(this.seed, accountIndex, addressIndex);
+            return deriveFromSeed(this.seed, WALLET_SCHEME, accountIndex, addressIndex);
         } catch (error) {
             logger.error('Failed to derive account', { accountIndex, addressIndex, error });
             throw error;
@@ -228,7 +226,6 @@ export class HDWallet {
         accountIndex: number;
         addressIndex: number;
         address: string;
-        path: string;
         label?: string;
     }>> {
         const metadata = await this.loadMetadata();
@@ -237,7 +234,6 @@ export class HDWallet {
             accountIndex: number;
             addressIndex: number;
             address: string;
-            path: string;
             label?: string;
         }> = [];
 
@@ -247,7 +243,6 @@ export class HDWallet {
                 accountIndex,
                 addressIndex,
                 address: account.address,
-                path: account.path,
                 label: addressLabel(metadata, account.address)
             });
         }
@@ -265,7 +260,6 @@ export class HDWallet {
             accountIndex: number;
             addressIndex: number;
             address: string;
-            path: string;
             label?: string;
             balances: Map<string, string>;
         }>;
@@ -276,7 +270,6 @@ export class HDWallet {
             accountIndex: number;
             addressIndex: number;
             address: string;
-            path: string;
             label?: string;
             balances: Map<string, string>;
         }> = [];
@@ -646,7 +639,6 @@ export class HDWallet {
     ): Promise<{
         address: string;
         index: number;
-        path: string;
         accountIndex: number;
         label?: string;
     }> {
@@ -655,31 +647,29 @@ export class HDWallet {
 
             // The next index is taken and recorded in one step under the wallet file lock, from what the file holds
             // at that moment: two processes asking at the same time get two different addresses
-            let taken: { addressIndex: number; address: string; path: string } | undefined;
+            let taken: { addressIndex: number; address: string } | undefined;
             await this.changeMetadata(metadata => {
                 const next = withNextAddress(metadata, accountIndex);
                 const derived = this.getAccount(accountIndex, next.addressIndex);
-                taken = { addressIndex: next.addressIndex, address: derived.address, path: derived.path };
+                taken = { addressIndex: next.addressIndex, address: derived.address };
                 return label ? withAddressLabel(next.metadata, derived.address, label) : next.metadata;
             });
             if (!taken) {
                 throw new Error('The next address was not recorded in the wallet file');
             }
             const next = { addressIndex: taken.addressIndex };
-            const account = { address: taken.address, path: taken.path };
+            const account = { address: taken.address };
 
             logger.info('New address generated', { accountIndex, addressIndex: next.addressIndex, address: account.address, label });
 
             const result: {
                 address: string;
                 index: number;
-                path: string;
                 accountIndex: number;
                 label?: string;
             } = {
                 address: account.address,
                 index: next.addressIndex,
-                path: account.path,
                 accountIndex
             };
 
@@ -713,16 +703,9 @@ export class HDWallet {
      * Get account details by address
      * Searches each tracked account up to its last tracked index plus the gap limit
      * @param targetAddress The address to search for
-     * @returns Account details or null if not found
+     * @returns The key pair of the address with its account and address index, or null if not found
      */
-    async getAccountByAddress(targetAddress: string): Promise<{
-        path: string;
-        privateKey: string;
-        publicKey: string;
-        address: string;
-        accountIndex: number;
-        addressIndex: number;
-    } | null> {
+    async getAccountByAddress(targetAddress: string): Promise<(DerivedAccount & { accountIndex: number; addressIndex: number }) | null> {
         try {
             logger.debug('Searching for account by address', { targetAddress });
 
@@ -735,7 +718,7 @@ export class HDWallet {
                     const account = this.getAccount(accountIndex, addressIndex);
 
                     if (account.address === targetAddress) {
-                        logger.debug('Address found', { accountIndex, addressIndex, path: account.path });
+                        logger.debug('Address found', { accountIndex, addressIndex });
 
                         return {
                             ...account,

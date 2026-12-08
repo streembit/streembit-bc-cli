@@ -107,7 +107,7 @@ means the same thing in both.
 | `getbalance` | the total SBRIT of the wallet's tracked addresses |
 | `getnewaddress [label]` | the next unused address of account 0 |
 | `validateaddress <address>` | `isvalid`, `address`, `iscontract`; opens no wallet and contacts no server |
-| `getaddress <public key>` | the address of a compressed public key (66 hex characters); opens no wallet and contacts no server |
+| `getaddress <public key>` | the address of a public key, given as its public key string, which begins with `P` and carries its scheme; opens no wallet and contacts no server |
 | `getwalletinfo` | what the wallet file says about itself; no password needed |
 | `setlabel <address> <label>` | label a wallet address; an empty label removes it |
 | `sendtoaddress <to> <amount> [SBRIT] [--from <address>] [--yes]` | send from account 0, address 0, or from `--from` |
@@ -121,9 +121,9 @@ means the same thing in both.
 
 | Command | What it does |
 |---|---|
-| `wallet-create` | a new wallet: twelve-word phrase shown once, password per the policy, file sealed into the data directory |
-| `wallet-restore` | the same from an existing phrase |
-| `wallet-show [account] [count]` | the wallet's addresses and derivation paths |
+| `wallet-create` | a new wallet: recovery phrase of 24 words shown once, password per the policy, file sealed into the data directory |
+| `wallet-restore` | the same from an existing phrase of 24 words; a phrase of 12 words is refused |
+| `wallet-show [account] [count]` | the wallet's addresses, by address index |
 | `wallet-addresses` | the addresses tracked in the wallet file, with labels |
 | `wallet-new-address [account] [--label <l>]` | the next unused address of an account |
 | `wallet-discover [max_addresses]` | find the used addresses of the wallet and track them |
@@ -144,7 +144,7 @@ means the same thing in both.
 | Command | What it does |
 |---|---|
 | `getcontract <contract_address\|contract_name>` | `cid`, `codehash`, `sandboxhash`, `location` of the contract's active version; `cid` is the contract's address. The contract is given by its address or by its name, for example `validator_v1`, `accountable_node_v1` or `governance_v1` |
-| `contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <hex>] [--data <json\|file>] [--amount <n>] [--yes]` | review, confirm, sign and submit a contract call, from a wallet address or signed with a private key; see Signing a contract call with a node key below |
+| `contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <secret>] [--data <json\|file>] [--amount <n>] [--yes]` | review, confirm, sign and submit a contract call, from a wallet address or signed with a private key; see Signing a contract call with a node key below |
 
 `getnode` and `getvalidator` read the records from the mirror's cell route, `/api/v1/cell`, and need a mirror
 that serves the cells under `acnode/` and `validator/`. `getcontract <contract_name>` reads the contract's
@@ -168,7 +168,7 @@ collects the signatures and submits the transaction when the threshold is reache
 
 - The key of `multisig-request`, `multisig-pending`, `multisig-sign` and `multisig-watch` is a wallet address,
   `--from <address>` or account 0, address 0 when left out, or `--key-env <NAME>`: an environment variable
-  that holds a private key of 64 hex characters. `--key-env` is for a key that is in no wallet, such as the
+  that holds the secret string of a private key, which begins with `S`. `--key-env` is for a key that is in no wallet, such as the
   second registered key of an Accountable Node; it needs no wallet and no password. Set the variable where
   the environment is configured, not on the command line.
 - The requests are kept by the Accountable Node alone, not on the chain, so these commands read and write
@@ -208,8 +208,15 @@ When the mirror is a block behind and the node refuses a transaction's sequence,
 again with the sequence the node names and submitted once more.
 
 The password policy is the SDK's: twelve characters with a lower-case letter, an upper-case letter, a digit
-and a special character. The password is never stored; the twelve words are the wallet, the password guards
+and a special character. The password is never stored; the 24 words are the wallet, the password guards
 the file on this machine.
+
+Keys are written as key strings. A key belongs to a signature scheme, and the wallet derives its keys with the
+scheme `secp256k1`. Where a key is typed or printed it is one string that carries its scheme and a checksum: a
+public key string begins with `P`, the secret string of a private key begins with `S`, and a string that is cut
+off or changed is refused. An address has 52 characters and begins with `SB`, a contract's with `CB`. A wallet
+file or a key of an earlier version, a phrase of 12 words or a key in hex, is not read: create or restore the
+wallet again.
 
 On Linux and macOS a new wallet file, and a backup of it, is created readable by its owner only (permissions
 600), in a data directory created 700. A file that already exists keeps its permissions: a wallet created by
@@ -266,7 +273,7 @@ Three contract methods must be sent by a node's own registered key, which is in 
 | `register` of `accountable_node_v1` | one of the keys given in `publicKeys` |
 | `approve` of `validator_v1` | the key of the ACTIVE Accountable Node |
 
-`contract-call-send --private-key <hex>` signs the call with the given private key, 64 hex characters. The
+`contract-call-send --private-key <secret>` signs the call with the given private key, written as its secret string, which begins with `S`. The
 sender is the address of that key. The wallet file is not opened and no password is asked. When `--from` is
 given as well it must be that address, otherwise the command stops. The review shows the address and the line
 `Signing key: --private-key`. Everything else is as without the option: the balance, the sequence and the
@@ -285,10 +292,10 @@ unset KEY
 A validator's registration and approval, from the node's public key to the active validator:
 
 ```bash
-streembit-cli getaddress <public key>             # the address of the node key
+streembit-cli getaddress <public key string>      # the address of the node key
 streembit-cli faucet <address>                    # on a test network: SBRIT for the fee
 streembit-cli getcontract validator_v1            # cid is the validator contract's address
-streembit-cli contract-call-send --contract <validator contract address> --method register --private-key "$VALIDATOR_KEY" --data '{"validatorId":"validator3","signing_pubkey":"<public key>","endpoint":"<address>"}'
+streembit-cli contract-call-send --contract <validator contract address> --method register --private-key "$VALIDATOR_KEY" --data '{"validatorId":"validator3","signing_pubkey":"<public key string>"}'
 streembit-cli contract-call-send --contract <validator contract address> --method approve --private-key "$NODE_KEY" --data '{"validator_id":"validator3"}'
 streembit-cli getvalidator validator3
 ```
@@ -297,6 +304,10 @@ The two calls are signed with different keys, each read into its own variable as
 the validator's key, here `VALIDATOR_KEY`, by the applicant, and `approve` with the Accountable Node's key, here
 `NODE_KEY`, by the operator of the Accountable Node. An Accountable Node's application is sent the same way,
 with `register` to the address `getcontract accountable_node_v1` prints.
+
+These contracts take every key in `--data` as its public key string, the one that begins with `P`:
+`signing_pubkey` of a validator's `register`, each entry of `publicKeys` of an Accountable Node's `register`,
+and `publicKey` of `addKey` and `removeKey`.
 
 ## Known issues
 

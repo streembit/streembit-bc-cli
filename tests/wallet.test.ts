@@ -15,15 +15,18 @@ process.env.WALLET_DATA_DIR = tempDir;
 
 import { configureApi, configureReadApi } from 'streembit-bc-sdk/api';
 import { createUserAddress, deriveFromSeed, seedFromMnemonic } from 'streembit-bc-sdk';
+import { SCHEME_SECP256K1 } from 'streembit-bc-types';
 import { spawn } from 'node:child_process';
 import { HDWallet } from '../src/wallet';
 import { withFileLock, writeJsonToFile, readJsonFromFile } from '../src/files';
 import { WalletPath, Network, setNetwork } from '../src/config';
 
-const MNEMONIC = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+/** The BIP-39 test phrase of 24 words; the SDK refuses one of 12 */
+const MNEMONIC = `${'abandon '.repeat(23)}art`;
+const MNEMONIC_12_WORDS = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const PASSWORD = 'Wallet-File#2026';
-const ADDRESS0 = deriveFromSeed(seedFromMnemonic(MNEMONIC), 0, 0).address;
-const ADDRESS1 = deriveFromSeed(seedFromMnemonic(MNEMONIC), 0, 1).address;
+const ADDRESS0 = deriveFromSeed(seedFromMnemonic(MNEMONIC), SCHEME_SECP256K1, 0, 0).address;
+const ADDRESS1 = deriveFromSeed(seedFromMnemonic(MNEMONIC), SCHEME_SECP256K1, 0, 1).address;
 
 let server: Server;
 
@@ -60,11 +63,16 @@ describe('HDWallet (CLI)', () => {
         fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
-    it('derives the same addresses as the SDK and refuses an invalid phrase', () => {
+    it('derives the same addresses as the SDK with its scheme and refuses an invalid phrase', () => {
         const wallet = HDWallet.__createForTesting(MNEMONIC);
-        assert.equal(wallet.getAccount(0, 0).address, ADDRESS0);
-        assert.equal(wallet.getAccount(0, 0).address, createUserAddress(wallet.getAccount(0, 0).publicKey));
+        const account = wallet.getAccount(0, 0);
+        assert.equal(account.address, ADDRESS0);
+        assert.equal(account.address, createUserAddress(account));
+        assert.equal(account.scheme, SCHEME_SECP256K1);
+        assert.equal(account.address.length, 52);
+        assert.equal('path' in account, false);
         assert.throws(() => HDWallet.__createForTesting('invalid mnemonic phrase'), /Invalid mnemonic phrase/);
+        assert.throws(() => HDWallet.__createForTesting(MNEMONIC_12_WORDS), /Invalid mnemonic phrase/);
     });
 
     it('creates, saves, reloads and tracks addresses in the data directory', async () => {
@@ -86,13 +94,13 @@ describe('HDWallet (CLI)', () => {
         assert.equal(first.address, ADDRESS1);
         const next = await loaded.getNextAddress(0);
         assert.equal(next.index, 2);
-        assert.equal(next.address, deriveFromSeed(seedFromMnemonic(MNEMONIC), 0, 2).address);
+        assert.equal(next.address, deriveFromSeed(seedFromMnemonic(MNEMONIC), SCHEME_SECP256K1, 0, 2).address);
         const known = await loaded.listKnownAddresses();
         assert.deepEqual(known.map(k => [k.addressIndex, k.label]), [[0, undefined], [1, 'savings'], [2, undefined]]);
 
         const found = await loaded.getAccountByAddress(ADDRESS1);
         assert.equal(found?.addressIndex, 1);
-        assert.equal(await loaded.getAccountByAddress(createUserAddress(deriveFromSeed(seedFromMnemonic(MNEMONIC), 5, 0).publicKey)), null);
+        assert.equal(await loaded.getAccountByAddress(deriveFromSeed(seedFromMnemonic(MNEMONIC), SCHEME_SECP256K1, 5, 0).address), null);
     });
 
     it('refuses a wrong password on reload', async () => {
@@ -185,7 +193,7 @@ describe('HDWallet (CLI)', () => {
         fs.mkdirSync(path.join(dir, 'folder'));
         await assert.rejects(writeJsonToFile(path.join(dir, 'folder'), small));
         assert.deepEqual(fs.readdirSync(dir).sort(), ['data.json', 'folder']);
-        assert.equal((await readJsonFromFile(target)).name, 'small');
+        assert.equal((await readJsonFromFile<{ name: string }>(target)).name, 'small');
 
         // The permissions of an existing file are kept (POSIX; Windows has no such permissions)
         if (process.platform !== 'win32') {
