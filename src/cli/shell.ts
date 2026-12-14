@@ -28,10 +28,6 @@ export function getCommand(name: string): CommandDef | undefined {
     return registry.get((name || '').toLowerCase());
 }
 
-export function clearCommands(): void {
-    registry.clear();
-}
-
 /** Run one command by name; an unknown command and a handler that throws are printed as errors, never thrown */
 export async function runCommand(cmd: string, args: string[]): Promise<void> {
     const def = getCommand(cmd);

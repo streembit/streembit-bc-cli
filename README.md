@@ -105,7 +105,7 @@ means the same thing in both.
 | `getbestblockhash` | the hash of the tip block |
 | `getblockchaininfo` | `chain`, `blocks`, `bestblockhash`, `chainid`, `version` |
 | `getbalance` | the total SBRIT of the wallet's tracked addresses |
-| `getnewaddress [label]` | the next unused address of account 0 |
+| `getnewaddress [label]` | the next address of the wallet, in its latest account; see Accounts, addresses and discovery below |
 | `validateaddress <address>` | `isvalid`, `address`, `iscontract`; opens no wallet and contacts no server |
 | `getaddress <public key>` | the address of a public key, given as its public key string, which begins with `P` and carries its scheme; opens no wallet and contacts no server |
 | `getwalletinfo` | what the wallet file says about itself; no password needed |
@@ -122,15 +122,15 @@ means the same thing in both.
 | Command | What it does |
 |---|---|
 | `wallet-create` | a new wallet: recovery phrase of 24 words shown once, password per the policy, file sealed into the data directory |
-| `wallet-restore` | the same from an existing phrase of 24 words; a phrase of 12 words is refused |
-| `wallet-show [account] [count]` | the wallet's addresses, by address index |
-| `wallet-addresses` | the addresses tracked in the wallet file, with labels |
-| `wallet-new-address [account] [--label <l>]` | the next unused address of an account |
-| `wallet-discover [max_addresses]` | find the used addresses of the wallet and track them |
-| `wallet-balance [account] [index]` | balance and sequence of a wallet address |
+| `wallet-restore` | the same from an existing phrase of 24 words; a phrase of 12 words is refused. The used addresses of every account are then found on the mirror and shown; no second command is needed |
+| `wallet-addresses` | every handed-out address of every opened account, with its account, balance and label |
+| `wallet-new-address [--label <l>]` | the next address of the wallet, in its latest account |
+| `wallet-add-account` | open the next account and print its first address |
+| `wallet-discover` | find the used addresses of the wallet again and show them; a manual refresh, not a required step |
+| `wallet-balance [address]` | without an argument the total of the wallet and of each account; with a wallet address, its balance and sequence |
 | `addressbalance <address>` | balance and sequence of any address |
 | `faucet [address]` | test SBRIT from the Accountable Node of a test network, for the address or for account 0, address 0 of the wallet; see Faucet below |
-| `wallet-transactions [account] [index] [--count <n>]` | the newest transactions of one wallet address, as a table |
+| `wallet-transactions [address] [--count <n>]` | the newest transactions as a table: of the whole wallet, or of one wallet address |
 | `wallet-mnemonic` | show the recovery phrase; the password is always typed |
 | `wallet-export <file>` | the same as `backupwallet` |
 | `wallet-import <backup file>` | install a backup as the wallet; it keeps the backup's password |
@@ -211,12 +211,43 @@ The password policy is the SDK's: twelve characters with a lower-case letter, an
 and a special character. The password is never stored; the 24 words are the wallet, the password guards
 the file on this machine.
 
-Keys are written as key strings. A key belongs to a signature scheme, and the wallet derives its keys with the
-scheme `secp256k1`. Where a key is typed or printed it is one string that carries its scheme and a checksum: a
-public key string begins with `P`, the secret string of a private key begins with `S`, and a string that is cut
-off or changed is refused. An address has 52 characters and begins with `SB`, a contract's with `CB`. A wallet
-file or a key of an earlier version, a phrase of 12 words or a key in hex, is not read: create or restore the
-wallet again.
+Keys are written as key strings. A key belongs to a signature scheme. A wallet has one scheme, recorded in its
+wallet file in the field `scheme`, and derives every key with it: `ed25519`, the SDK's default, for a wallet
+created or restored here. The CLI states no scheme of its own, so the same phrase gives the same addresses in
+every client built on the SDK. A key that is in no wallet, given with `--private-key` or `--key-env`, has the
+scheme its secret string carries. Where a key is typed or printed it is one string that carries its scheme and a
+checksum: a public key string begins with `P`, the secret string of a private key begins with `S`, and a string
+that is cut off or changed is refused. An address has 52 characters and begins with `SB`, a contract's with `CB`.
+A wallet file or a key of an earlier version, a wallet file without a scheme, a phrase of 12 words or a key in
+hex, is not read: create or restore the wallet again.
+
+## Accounts, addresses and discovery
+
+No command takes an account number or an address index. The wallet makes its accounts and addresses in sequence,
+and where a command takes an address of the wallet it is the address itself, copied from `wallet-addresses`.
+The rules are the SDK's, the same in every client, so that a wallet restored from its 24 words alone finds every
+used address again.
+
+- **Discovery.** Whenever the wallet is opened, the used addresses are looked up on the mirror and recorded in the
+  wallet file: on every single command that opens the wallet, and once in the shell, when its first command
+  opens it. An address is used when it holds SBRIT or has sent a transaction. The accounts are searched in their
+  order until one has no used address, each account until 20 unused addresses in a row. So a restored wallet shows
+  every used address and the right balance without a further command. `wallet-discover` runs it again by hand.
+  When the mirror does not answer, a note is printed on stderr and the command goes on with the addresses the
+  wallet file tracks already.
+- **A new address.** `wallet-new-address` and `getnewaddress` make the next address of the latest account. They are
+  refused while 20 addresses of that account wait for a payment: a new one can be made after one of them has been
+  paid.
+- **A new account.** `wallet-add-account` opens the next account, the one after the latest, and prints its first
+  address. It is refused while the latest account has not received a payment. Once account 1 is opened, new
+  addresses are made in account 1; the addresses of account 0 keep working, and its funds stay in the balance and
+  can be sent.
+- **A refusal and a failure.** A refusal by one of these rules is printed as `<command> refused: ...` with what
+  lifts it, and nothing was changed. A read the mirror did not answer is printed as `<command> failed: ...`.
+- **The sender.** `sendtoaddress`, `contract-call-send`, the multisig commands and `faucet` use account 0,
+  address 0 unless an address of the wallet is given with `--from`.
+- A restore gives every account that holds or held funds, every used address and the balance. It does not give
+  the labels, which are in the wallet file only: keep a backup made with `backupwallet`.
 
 On Linux and macOS a new wallet file, and a backup of it, is created readable by its owner only (permissions
 600), in a data directory created 700. A file that already exists keeps its permissions: a wallet created by

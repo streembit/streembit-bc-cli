@@ -16,22 +16,25 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'streembit-cli-commands-')
 process.env.WALLET_DATA_DIR = tempDir;
 
 import { configureApi, configureReadApi } from 'streembit-bc-sdk/api';
-import { deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, createKeyPair, encodePublicKey, encodeSecret, validateAddress, validateTransactionSignatures, validateTransactionAddressOwnership } from 'streembit-bc-sdk';
+import { deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, createKeyPair, encodePublicKey, encodeSecret, validateAddress, validateTransactionSignatures, validateTransactionAddressOwnership, DEFAULT_WALLET_SCHEME, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
 import { NSkey, SCHEME_SECP256K1 } from 'streembit-bc-types';
 import type { Transaction } from 'streembit-bc-types';
 import { HDWallet } from '../src/wallet';
 import { setNetwork } from '../src/config';
 import { PassThrough } from 'node:stream';
-import { splitArgs, registerCommand, clearCommands, startRepl, askShell } from '../src/cli/shell';
+import { splitArgs, registerCommand, startRepl, askShell } from '../src/cli/shell';
 import { promptConfirm, promptPassword } from '../src/cli/input';
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
-import { faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 /** The BIP-39 test phrase of 24 words */
 const MNEMONIC = `${'abandon '.repeat(23)}art`;
 const PASSWORD = 'Wallet-File#2026';
-const ADDRESS0 = deriveFromSeed(seedFromMnemonic(MNEMONIC), SCHEME_SECP256K1, 0, 0).address;
+/** The address of an account and address index of the wallet, derived by the SDK with the scheme of a new wallet */
+const addressOf = (accountIndex: number, addressIndex: number): string => deriveFromSeed(seedFromMnemonic(MNEMONIC), DEFAULT_WALLET_SCHEME, accountIndex, addressIndex).address;
+const ADDRESS0 = addressOf(0, 0);
+// The keys below are in no wallet: they have their own scheme, another one than the wallet's
 const OTHER = createUserAddress(createKeyPair(SCHEME_SECP256K1));
 const CONTRACT = createContractAddress('dist/node/smart-contracts/demo.js', createKeyPair(SCHEME_SECP256K1), 1337);
 // A key that is in no wallet, as the registered key of a node, with its address; the mirror gives the address a balance.
@@ -53,6 +56,8 @@ let submitted: Array<Record<string, unknown>> = [];
 // The network the fake mirror reports, the requests it received, and how the fake node answers the faucet route with the bodies it received there
 let mirrorNetwork = 'devnet';
 let mirrorRequests: string[] = [];
+// Accounts a test adds to the fake mirror, by address; address 0 of the wallet and the node key hold 2 SBRIT at sequence 1, every other address is unseen
+const mirrorAccounts = new Map<string, { balance: string; sequence: number }>();
 type FaucetAnswer = 'included' | 'pending' | 'mainnet' | 'validator' | 'funded' | 'empty' | 'rejected';
 let faucetAnswer: FaucetAnswer = 'included';
 let faucetBodies: string[] = [];
@@ -90,7 +95,19 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
         });
         return;
     }
+    // The list read of the mirror: one entry per address asked, in the order asked, an unseen address as balance 0 and sequence 0
+    if (req.method === 'POST' && url === '/api/v1/accounts/query') {
+        let text = '';
+        req.on('data', chunk => { text += chunk; });
+        req.on('end', () => {
+            const asked = (JSON.parse(text) as { addresses: string[] }).addresses;
+            reply(200, { accounts: asked.map(address => ({ address, ...(mirrorAccounts.get(address) ?? (address === ADDRESS0 || address === NODE_KEY_ADDRESS ? { balance: '2', sequence: 1 } : { balance: '0', sequence: 0 })) })), height: 42 });
+        });
+        return;
+    }
     if (url === '/api/v1/status') return reply(200, { chainId: 1337, version: 1, network: mirrorNetwork, height: 42, tip: 'ab'.repeat(32) });
+    const added = url.startsWith('/api/v1/accounts/') ? mirrorAccounts.get(decodeURIComponent(url.slice('/api/v1/accounts/'.length))) : undefined;
+    if (added) return reply(200, { address: decodeURIComponent(url.slice('/api/v1/accounts/'.length)), ...added });
     if (url === `/api/v1/accounts/${ADDRESS0}`) return reply(200, { address: ADDRESS0, balance: '2', sequence: 1 });
     if (url === `/api/v1/accounts/${NODE_KEY_ADDRESS}`) return reply(200, { address: NODE_KEY_ADDRESS, balance: '2', sequence: 1 });
     // The mirror's cell route: the text of the cell, or 404 with the height while the mirror does not have the cell
@@ -256,7 +273,6 @@ describe('Wallet commands', () => {
             await shellClosed;
             process.exit = realExit;
             if (realStdin) Object.defineProperty(process, 'stdin', realStdin);
-            clearCommands();
         }
         assert.equal(exitCode, 0);
         assert.equal(askShell('closed?'), null);
@@ -333,19 +349,42 @@ describe('Wallet commands', () => {
         assert.match(errors.join('\n'), /Usage: addressbalance/);
     });
 
-    it('wallet-balance and wallet-transactions use the unlocked wallet', async () => {
+    it('wallet-balance and wallet-transactions take an address of the wallet, never an account number or an address index', async () => {
         reset();
         await walletBalanceCmd.handler([]);
+        assert.match(output(), /Account 0:\s+2 SBRIT/);
+        assert.match(output(), /Total:\s+2 SBRIT/);
+        assert.deepEqual(errors, []);
+        reset();
+        await walletBalanceCmd.handler([ADDRESS0]);
         assert.match(output(), new RegExp(`Address:\\s+${ADDRESS0}`));
         assert.match(output(), /Balance:\s+2 SBRIT/);
+        assert.match(output(), /Sequence: 1/);
         reset();
-        await walletTransactionsCmd.handler([]);
+        await walletTransactionsCmd.handler([ADDRESS0]);
+        assert.match(output(), new RegExp(`Transactions of ${ADDRESS0}`));
         assert.match(output(), /received/);
         assert.match(output(), new RegExp(OTHER));
         assert.match(output(), new RegExp('a'.repeat(64)));
-        reset();
-        await walletTransactionsCmd.handler(['0', '0', '--count', '0']);
-        assert.match(errors.join('\n'), /--count must be a positive integer/);
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/accounts/${ADDRESS0}/transactions?limit=20`]);
+
+        // What was an account number and an address index is refused before any request, and so is an address of another wallet
+        for (const [command, args, message] of [
+            [walletBalanceCmd, ['0', '0'], /Usage: wallet-balance \[address\]/],
+            [walletBalanceCmd, ['0'], /Invalid address: 0/],
+            [walletBalanceCmd, [OTHER], /is not in this wallet/],
+            [walletTransactionsCmd, ['0', '0'], /Usage: wallet-transactions \[address\] \[--count <n>\]/],
+            [walletTransactionsCmd, ['0'], /Invalid address: 0/],
+            [walletTransactionsCmd, [OTHER], /is not in this wallet/],
+            [walletTransactionsCmd, ['--count', '0'], /--count must be a positive integer/],
+            [walletTransactionsCmd, [ADDRESS0, '--count', '1.5'], /--count must be a positive integer/]
+        ] as Array<[typeof walletBalanceCmd, string[], RegExp]>) {
+            reset();
+            await command.handler(args);
+            assert.match(errors.join('\n'), message);
+            assert.equal(output(), '');
+            assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+        }
     });
 
     it('formats a history row with the direction seen from the wallet address', () => {
@@ -463,6 +502,12 @@ describe('Wallet commands', () => {
         assert.equal(submitted[0].to, OTHER);
         assert.equal(submitted[0].amount, '1');
         assert.equal(submitted[0].sequence, 3);
+        // Signed with the wallet's key of its scheme: the signature verifies, as the node checks it, and its key owns the sender address
+        const signed = submitted[0] as unknown as Transaction;
+        assert.deepEqual(validateTransactionSignatures(signed), { valid: true });
+        assert.equal(validateTransactionAddressOwnership(signed), true);
+        assert.deepEqual(signed.signature.map(sig => sig.publickey), [HDWallet.getInstance().getAccount(0, 0).publickey]);
+        assert.equal(HDWallet.getInstance().getAccount(0, 0).scheme, DEFAULT_WALLET_SCHEME);
         reset();
         await sendToAddressCmd.handler([ADDRESS0, OTHER, 'SBRIT', '0.5', '--yes']);
         assert.equal(output(), SUBMITTED_TXID);
@@ -741,7 +786,7 @@ describe('Wallet commands', () => {
     it('listtransactions prints the history of the whole wallet as JSON: one entry per balance change, the fee split out, oldest first', async () => {
         // A labelled address of the wallet beside address 0, and every tracked address the history is asked for
         const wallet = HDWallet.getInstance();
-        const payroll = (await wallet.getNextAddress(0, 'payroll')).address;
+        const payroll = (await wallet.getNextAddress('payroll')).address;
         const tracked = (await wallet.listKnownAddresses()).map(known => known.address);
         assert.ok(tracked.includes(ADDRESS0) && tracked.includes(payroll));
 
@@ -819,6 +864,300 @@ describe('Wallet commands', () => {
             assert.deepEqual(nodeRequests, []);
         } finally {
             historyFails = false;
+        }
+    });
+
+    it('no command takes an account number or an address index: wallet-show is gone and wallet-add-account is there', () => {
+        const names = walletCommands.map(command => command.name);
+        assert.equal(names.includes('wallet-show'), false);
+        assert.equal(walletCommands.includes(walletAddAccountCmd), true);
+        assert.deepEqual(walletCommands.filter(command => /account_index|address_index|max_addresses/.test(command.usage ?? '')).map(command => command.name), []);
+        assert.deepEqual([walletNewAddressCmd.usage, walletAddAccountCmd.usage, walletBalanceCmd.usage, walletTransactionsCmd.usage, walletDiscoverCmd.usage, walletAddressesCmd.usage, getNewAddressCmd.usage],
+            ['wallet-new-address [--label <label>]', 'wallet-add-account', 'wallet-balance [address]', 'wallet-transactions [address] [--count <n>]', 'wallet-discover', 'wallet-addresses', 'getnewaddress [label]']);
+    });
+
+    it('wallet-new-address and wallet-add-account follow the rules of the SDK, and a refusal is told apart from a failed read', async () => {
+        const fileText = (): string => fs.readFileSync(path.join(tempDir, 'wallet.json'), 'utf-8');
+        const tracked = async (): Promise<Array<[number, number]>> => (await HDWallet.getInstance().listKnownAddresses()).map(known => [known.accountIndex, known.addressIndex] as [number, number]);
+        // The addresses the tests before made: 0, the one labelled at getnewaddress and the one of listtransactions, all in account 0
+        assert.deepEqual(await tracked(), [[0, 0], [0, 1], [0, 2]]);
+
+        // An account number is not taken: nothing is read and nothing is made
+        let before = fileText();
+        for (const [command, args, message] of [
+            [walletNewAddressCmd, ['1'], /Usage: wallet-new-address \[--label <label>\]/],
+            [walletNewAddressCmd, ['0', '--label', 'x'], /Usage: wallet-new-address \[--label <label>\]/],
+            [walletAddAccountCmd, ['1'], /Usage: wallet-add-account/]
+        ] as Array<[typeof walletNewAddressCmd, string[], RegExp]>) {
+            reset();
+            await command.handler(args);
+            assert.match(errors.join('\n'), message);
+            assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
+        }
+        assert.equal(fileText(), before);
+
+        // The next address of the latest account, here account 0, with its label
+        reset();
+        await walletNewAddressCmd.handler(['--label', 'shop']);
+        assert.deepEqual(errors, []);
+        assert.ok(lines.includes(`Address:  ${addressOf(0, 3)}`));
+        assert.ok(lines.includes('Index:    3'));
+        assert.ok(lines.includes('Account:  0'));
+        assert.ok(lines.includes('Label:    shop'));
+
+        // Account 0 holds SBRIT: the next account is opened, and from then on new addresses are made in it
+        reset();
+        await walletAddAccountCmd.handler([]);
+        assert.deepEqual(errors, []);
+        assert.ok(lines.includes('\nAccount 1 opened'));
+        assert.ok(lines.includes(`Address:  ${addressOf(1, 0)}`));
+        assert.deepEqual(nodeRequests, []);
+        assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+        reset();
+        await getNewAddressCmd.handler([]);
+        assert.equal(output(), addressOf(1, 1));
+
+        // Account 1 was not paid: a further account is refused by the rule, with exit code 1, and nothing is changed
+        before = fileText();
+        reset();
+        let errorsBefore = printedErrors();
+        await walletAddAccountCmd.handler([]);
+        assert.equal(errors.length, 1);
+        assert.equal(errors[0], 'Error: wallet-add-account refused: Account 1, the latest account, has not received a payment yet. A new account can be added after it has. No account was added.');
+        assert.equal(printedErrors() - errorsBefore, 1);
+        assert.equal(output(), '');
+        assert.equal(fileText(), before);
+
+        // New addresses up to the gap limit of addresses that wait for a payment; the one after is refused by both commands
+        for (let index = 2; index < ADDRESS_GAP_LIMIT; index++) {
+            reset();
+            await getNewAddressCmd.handler([]);
+            assert.equal(output(), addressOf(1, index));
+        }
+        before = fileText();
+        const refusal = `refused: Account 1 already has ${ADDRESS_GAP_LIMIT} addresses that wait for a payment. A new address can be made after one of them has been paid. No address was made.`;
+        reset();
+        errorsBefore = printedErrors();
+        await getNewAddressCmd.handler(['late']);
+        assert.deepEqual(errors, [`Error: getnewaddress ${refusal}`]);
+        assert.equal(output(), '');
+        reset();
+        await walletNewAddressCmd.handler(['--label', 'late']);
+        assert.deepEqual(errors, [`Error: wallet-new-address ${refusal}`]);
+        assert.equal(printedErrors() - errorsBefore, 2);
+        assert.equal(fileText(), before);
+        assert.deepEqual(nodeRequests, []);
+
+        // After a payment to one of them the next address is made
+        mirrorAccounts.set(addressOf(1, 5), { balance: '1.25', sequence: 0 });
+        reset();
+        await getNewAddressCmd.handler([]);
+        assert.deepEqual(errors, []);
+        assert.equal(output(), addressOf(1, ADDRESS_GAP_LIMIT));
+    });
+
+    it('wallet-balance totals the wallet and each account, and wallet-addresses lists every address with account, balance and label', async () => {
+        // Each balance command is one request to the mirror: the balances come from its one discovery
+        reset();
+        await walletBalanceCmd.handler([]);
+        assert.deepEqual(errors, []);
+        assert.match(output(), /Account 0:\s+2 SBRIT/);
+        assert.match(output(), /Account 1:\s+1\.25 SBRIT/);
+        assert.match(output(), /Total:\s+3\.25 SBRIT/);
+        assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+        reset();
+        await getBalanceCmd.handler([]);
+        assert.equal(output(), '3.25000000');
+        assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+        reset();
+        await walletBalanceCmd.handler([addressOf(1, 5)]);
+        assert.match(output(), new RegExp(`Address:\\s+${addressOf(1, 5)}`));
+        assert.match(output(), /Balance:\s+1\.25 SBRIT/);
+        assert.match(output(), /Sequence: 0/);
+        assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+        // An address that is not of this wallet is refused without a request
+        reset();
+        await walletBalanceCmd.handler([OTHER]);
+        assert.match(errors.join('\n'), /is not in this wallet/);
+        assert.deepEqual(mirrorRequests, []);
+
+        reset();
+        await walletAddressesCmd.handler([]);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+        const rows = lines.filter(line => /^\s+\d+\s+\d+\s+SB/.test(line)).map(line => line.trim().split(/\s{2,}/));
+        // Account 0 with its four addresses, account 1 with its 21
+        assert.equal(rows.length, 4 + ADDRESS_GAP_LIMIT + 1);
+        assert.deepEqual(rows[0], ['0', '0', ADDRESS0, '2', '-']);
+        assert.deepEqual(rows[1], ['0', '1', addressOf(0, 1), '0', 'cold storage']);
+        assert.deepEqual(rows[3], ['0', '3', addressOf(0, 3), '0', 'shop']);
+        assert.deepEqual(rows[4], ['1', '0', addressOf(1, 0), '0', '-']);
+        assert.deepEqual(rows[9], ['1', '5', addressOf(1, 5), '1.25', '-']);
+        assert.deepEqual(nodeRequests, []);
+    });
+
+    it('wallet-transactions without an address lists the whole wallet, a row per balance change with its account', async () => {
+        const fee = { amount: '0.01', asset: 'SBRIT' };
+        const t5 = { txid: '5'.repeat(64), type: 'contract_call', from: ADDRESS0, to: CONTRACT, amount: '0', method: 'register', asset: 'SBRIT', timestamp: 1760700009500, blockCount: 9, position: 0, fee, balanceChanges: [{ address: ADDRESS0, role: 'sent', change: '-0.01' }] };
+        const t4 = { txid: '4'.repeat(64), type: 'transfer', from: ADDRESS0, to: addressOf(1, 5), amount: '1', asset: 'SBRIT', timestamp: 1760700008500, blockCount: 8, position: 1, fee, balanceChanges: [{ address: ADDRESS0, role: 'sent', change: '-1.01' }, { address: addressOf(1, 5), role: 'received', change: '1' }] };
+        const t1 = { txid: '1'.repeat(64), type: 'transfer', from: OTHER, to: ADDRESS0, amount: '3', asset: 'SBRIT', timestamp: 1760700003500, blockCount: 3, position: 0, fee, balanceChanges: [{ address: ADDRESS0, role: 'received', change: '3' }] };
+        const savedPages = historyPages;
+        historyPages = { first: { transactions: [t5, t4], next: 'p2' }, p2: { transactions: [t1], next: null } };
+        const tracked = (await HDWallet.getInstance().listKnownAddresses()).map(known => known.address);
+        try {
+            // Newest first; every address of every account is asked for, a page at a time
+            reset();
+            await walletTransactionsCmd.handler([]);
+            assert.deepEqual(errors, []);
+            const rows = lines.filter(line => /^\d{4}-\d\d-\d\d /.test(line));
+            assert.equal(rows.length, 4);
+            assert.match(rows[0], new RegExp(`^2025-10-17 11:20:09\\s+0\\s+call register\\s+${ADDRESS0}\\s+0\\.00000000\\s+${'5'.repeat(64)}$`));
+            assert.match(rows[1], new RegExp(`\\s0\\s+send\\s+${ADDRESS0}\\s+-1\\.00000000\\s+${'4'.repeat(64)}$`));
+            assert.match(rows[2], new RegExp(`\\s1\\s+receive\\s+${addressOf(1, 5)}\\s+1\\.00000000\\s+${'4'.repeat(64)}$`));
+            assert.match(rows[3], new RegExp(`\\s0\\s+receive\\s+${ADDRESS0}\\s+3\\.00000000\\s+${'1'.repeat(64)}$`));
+            assert.deepEqual(historyQueries, [{ addresses: tracked, limit: 20 }, { addresses: tracked, limit: 18, before: 'p2' }]);
+            assert.deepEqual(mirrorRequests, ['POST /api/v1/transactions/query', 'POST /api/v1/transactions/query']);
+            assert.deepEqual(nodeRequests, []);
+
+            // --count is a number of transactions: one page with that limit, and the rows of that transaction
+            reset();
+            await walletTransactionsCmd.handler(['--count', '1']);
+            assert.equal(lines.filter(line => /^\d{4}-\d\d-\d\d /.test(line)).length, 1);
+            assert.deepEqual(historyQueries, [{ addresses: tracked, limit: 1 }]);
+
+            // No transaction at all, and an error answer of the mirror
+            historyPages = { first: { transactions: [], next: null } };
+            reset();
+            await walletTransactionsCmd.handler([]);
+            assert.equal(output(), 'No transactions for the addresses of this wallet');
+            historyFails = true;
+            reset();
+            await walletTransactionsCmd.handler([]);
+            assert.match(errors.join('\n'), /Failed to list transactions: The mirror database is not available \[ERR_INTERNAL\]/);
+            assert.equal(output(), '');
+        } finally {
+            historyFails = false;
+            historyPages = savedPages;
+        }
+    });
+
+    it('a command that opens the wallet runs the discovery once in a session, a balance command reads the chain with one discovery each time, and wallet-discover runs it again', async () => {
+        const configuredPassword = process.env.WALLET_PASSWORD;
+        process.env.WALLET_PASSWORD = PASSWORD;
+        const wallet = HDWallet.getInstance();
+        const before = fs.readFileSync(path.join(tempDir, 'wallet.json'), 'utf-8');
+        // A payment to an address the wallet file does not track yet: address 10 of account 0, which tracks 0 to 3
+        mirrorAccounts.set(addressOf(0, 10), { balance: '4', sequence: 0 });
+        try {
+            // The session is open and the command is not a balance command: no discovery, the payment is not recorded
+            assert.equal(wallet, HDWallet.getInstance());
+            reset();
+            await walletTransactionsCmd.handler([]);
+            assert.equal(mirrorRequests.includes('POST /api/v1/accounts/query'), false);
+            assert.equal(fs.readFileSync(path.join(tempDir, 'wallet.json'), 'utf-8'), before);
+
+            // The command opens the wallet: the discovery runs and stores what it found; the next command of the session runs none
+            HDWallet.clearSession();
+            reset();
+            await walletTransactionsCmd.handler([]);
+            // Two list reads here: the first answer shows the payment at address 10, beyond what the request held for the gap limit after it
+            assert.equal(mirrorRequests.filter(request => request === 'POST /api/v1/accounts/query').length, 2);
+            assert.deepEqual(JSON.parse(fs.readFileSync(path.join(tempDir, 'wallet.json'), 'utf-8')).metadata.lastUsedAddress, { 0: 10, 1: ADDRESS_GAP_LIMIT });
+            reset();
+            await walletTransactionsCmd.handler([]);
+            assert.equal(mirrorRequests.includes('POST /api/v1/accounts/query'), false);
+
+            // A balance command that opens the wallet is one request in all: its discovery is the one of the opening, and the balance holds the payment
+            HDWallet.clearSession();
+            reset();
+            await getBalanceCmd.handler([]);
+            assert.deepEqual(errors, []);
+            assert.equal(output(), '7.25000000');
+            assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+            assert.deepEqual(nodeRequests, []);
+            const stored = JSON.parse(fs.readFileSync(path.join(tempDir, 'wallet.json'), 'utf-8')).metadata.lastUsedAddress;
+            assert.deepEqual(stored, { 0: 10, 1: ADDRESS_GAP_LIMIT });
+            const known = await HDWallet.getInstance().listKnownAddresses();
+            assert.equal(known.length, 11 + ADDRESS_GAP_LIMIT + 1);
+            // The labels are kept
+            assert.equal(known.find(entry => entry.address === addressOf(0, 3))?.label, 'shop');
+
+            // With the session open a balance command is one request too
+            reset();
+            await getBalanceCmd.handler([]);
+            assert.equal(output(), '7.25000000');
+            assert.deepEqual(mirrorRequests, ['POST /api/v1/accounts/query']);
+
+            // wallet-discover takes no argument and shows the used addresses of every account
+            reset();
+            await walletDiscoverCmd.handler(['20']);
+            assert.match(errors.join('\n'), /Usage: wallet-discover/);
+            assert.deepEqual(mirrorRequests, []);
+            reset();
+            await walletDiscoverCmd.handler([]);
+            assert.deepEqual(errors, []);
+            assert.ok(lines.includes(`Account 0 [0] ${ADDRESS0}  2 SBRIT  sequence 1`));
+            assert.ok(lines.includes(`Account 0 [10] ${addressOf(0, 10)}  4 SBRIT  sequence 0`));
+            assert.ok(lines.includes(`Account 1 [5] ${addressOf(1, 5)}  1.25 SBRIT  sequence 0`));
+            assert.ok(lines.includes('3 used address(es) in 2 account(s)'));
+        } finally {
+            if (configuredPassword === undefined) delete process.env.WALLET_PASSWORD; else process.env.WALLET_PASSWORD = configuredPassword;
+        }
+    });
+
+    it('while the mirror does not answer the wallet is still opened and listed, with a note; a command that needs a read fails, it is not refused', async () => {
+        // An address nothing listens on: a server that was started for its port and closed again
+        const closed = createServer();
+        await new Promise<void>(resolve => closed.listen(0, '127.0.0.1', resolve));
+        const closedUrl = `http://127.0.0.1:${port(closed)}`;
+        await new Promise<void>(resolve => closed.close(() => resolve()));
+        const configuredPassword = process.env.WALLET_PASSWORD;
+        process.env.WALLET_PASSWORD = PASSWORD;
+        configureReadApi(closedUrl);
+        HDWallet.clearSession();
+        try {
+            // The balances, which come from the discovery, are noted as not shown on standard error; the addresses are listed and no error is counted
+            reset();
+            let errorsBefore = printedErrors();
+            await walletAddressesCmd.handler([]);
+            assert.equal(errors.length, 1);
+            assert.ok(errors[0].startsWith(`The balances are not shown: The read API at ${closedUrl} did not answer`));
+            assert.equal(printedErrors() - errorsBefore, 0);
+            const rows = lines.filter(line => /^\s+\d+\s+\d+\s+SB/.test(line)).map(line => line.trim().split(/\s{2,}/));
+            assert.equal(rows.length, 11 + ADDRESS_GAP_LIMIT + 1);
+            assert.deepEqual(rows[0], ['0', '0', ADDRESS0, '-', '-']);
+            assert.equal(HDWallet.isAuthenticated(), true);
+
+            // A command that opens the wallet notes the discovery it could not make and goes on with the tracked addresses
+            HDWallet.clearSession();
+            reset();
+            await setLabelCmd.handler([ADDRESS0, 'offline']);
+            assert.equal(errors.length, 1);
+            assert.ok(errors[0].startsWith(`The address discovery was not made: The read API at ${closedUrl} did not answer`));
+            assert.ok(errors[0].endsWith('The wallet shows the addresses it tracks already.'));
+
+            // A new account needs a read of the mirror: the command fails, and says failed
+            reset();
+            errorsBefore = printedErrors();
+            await walletAddAccountCmd.handler([]);
+            assert.equal(errors.length, 1);
+            assert.ok(errors[0].startsWith(`Error: wallet-add-account failed: The read API at ${closedUrl} did not answer`));
+            assert.equal(errors[0].includes('refused'), false);
+            assert.equal(printedErrors() - errorsBefore, 1);
+            assert.equal(output(), '');
+
+            // The manual discovery is an error when it cannot be made, and so is a balance
+            reset();
+            await walletDiscoverCmd.handler([]);
+            assert.ok(errors.join('\n').startsWith(`Error: Failed to discover addresses: The read API at ${closedUrl} did not answer`));
+            reset();
+            await walletBalanceCmd.handler([]);
+            assert.ok(errors.join('\n').startsWith(`Error: Failed to check balance: The read API at ${closedUrl} did not answer`));
+            assert.equal(output(), '');
+            assert.deepEqual(nodeRequests, []);
+        } finally {
+            configureReadApi(`http://127.0.0.1:${port(server)}`);
+            if (configuredPassword === undefined) delete process.env.WALLET_PASSWORD; else process.env.WALLET_PASSWORD = configuredPassword;
         }
     });
 });

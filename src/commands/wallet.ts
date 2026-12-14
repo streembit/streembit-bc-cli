@@ -6,15 +6,20 @@
  * the SDK and submits it to the Accountable Node (NODE_URL); it attests the transfer and puts it in the mempool.
  * The node receives one more request from here, the faucet request of a test network. Command names follow the
  * Bitcoin CLI where one exists.
+ *
+ * No command takes an account number or an address index. Accounts and addresses are made in sequence by the SDK:
+ * a new address is the next one of the latest opened account, wallet-add-account opens the next account, and the
+ * user points at an address by the address itself. The used addresses are found by the SDK's discovery, which
+ * runs by itself whenever the wallet is opened.
  */
 
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
 import { NetworkKnown, setNetwork } from '../config';
-import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress } from 'streembit-bc-sdk';
+import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError } from 'streembit-bc-sdk/api';
-import type { TransactionRecord, WalletTransactionRecord } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
+import type { TransactionRecord, WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
 import type { Transaction, TxSignParam } from 'streembit-bc-types';
 import { existsSync, statSync, readFileSync } from 'node:fs';
@@ -47,8 +52,26 @@ async function walletPassword(): Promise<string> {
     return promptPassword('Enter wallet password: ');
 }
 
-/** Unlock the wallet kept in the data directory, with the password from WALLET_PASSWORD or the prompt when the session is not open. */
-export async function openWallet(): Promise<HDWallet | null> {
+/**
+ * What a command could not do with an account or an address of the wallet, as the user should read it. A refusal
+ * by a rule of the wallet (the SDK's WalletRuleError) is said in plain words with what lifts it; nothing was
+ * changed. Anything else is a read that failed, or another error, and is shown as it came.
+ */
+function describeWalletError(error: unknown): string {
+    if (error instanceof WalletRuleError) {
+        if (error.reason === 'address-gap') {
+            return `refused: Account ${error.accountIndex} already has ${ADDRESS_GAP_LIMIT} addresses that wait for a payment. A new address can be made after one of them has been paid. No address was made.`;
+        }
+        if (error.reason === 'account-not-used') {
+            return `refused: Account ${error.accountIndex}, the latest account, has not received a payment yet. A new account can be added after it has. No account was added.`;
+        }
+        return `refused: ${error.message}. Nothing was changed.`;
+    }
+    return `failed: ${describeApiError(error)}`;
+}
+
+/** Unlock the wallet kept in the data directory, with the password from WALLET_PASSWORD or the prompt when the session is not open; no discovery is run. */
+async function unlockWallet(): Promise<HDWallet | null> {
     if (!await HDWallet.exists()) {
         printError('No wallet found. Use wallet-create or wallet-restore first.');
         return null;
@@ -57,6 +80,50 @@ export async function openWallet(): Promise<HDWallet | null> {
         await HDWallet.initialize(await walletPassword());
     }
     return HDWallet.getInstance();
+}
+
+/**
+ * Run the address discovery of the wallet, which stores what it found in the wallet file. A discovery that could
+ * not be made, because the mirror did not answer, is noted beside the answer and is not an error: the command goes
+ * on with the addresses the wallet file tracks already, so a wallet is still opened and shown offline.
+ * @returns The used addresses, or null after the note
+ */
+async function discoverWallet(wallet: HDWallet): Promise<DiscoveredAddress[] | null> {
+    try {
+        return await wallet.discover();
+    } catch (error) {
+        printNote(`The address discovery was not made: ${describeApiError(error)}. The wallet shows the addresses it tracks already.`);
+        return null;
+    }
+}
+
+/**
+ * Open the wallet for a command: unlock it and, when this opens the session, run the address discovery, so that
+ * an address paid since the wallet was last opened is tracked without a manual step. In the shell the session
+ * stays open, so the discovery runs once; wallet-discover runs it again.
+ */
+export async function openWallet(): Promise<HDWallet | null> {
+    const opens = !HDWallet.isAuthenticated();
+    const wallet = await unlockWallet();
+    if (wallet && opens) {
+        await discoverWallet(wallet);
+    }
+    return wallet;
+}
+
+/** Print what a discovery found: the used addresses with their account, balance and sequence */
+function printDiscovered(found: DiscoveredAddress[]): void {
+    if (found.length === 0) {
+        printLine('No used address of this wallet was found on the read mirror');
+        return;
+    }
+    printLine('\nUsed addresses:');
+    printLine('='.repeat(100));
+    for (const entry of found) {
+        printLine(`Account ${entry.accountIndex} [${entry.addressIndex}] ${entry.address}  ${entry.balance} ${AssetId.SBRIT}  sequence ${entry.sequence}`);
+    }
+    printLine('='.repeat(100));
+    printLine(`${found.length} used address(es) in ${new Set(found.map(entry => entry.accountIndex)).size} account(s)`);
 }
 
 /**
@@ -217,6 +284,13 @@ export const walletRestoreCmd: CommandDef = {
             printLine('Wallet restored successfully!');
             printLine(`Your first address: ${account.address}`);
 
+            // The phrase is all a restore has: the used addresses of every account are found on the mirror at once, no second command is needed
+            printLine('Looking for the used addresses of the wallet...');
+            const found = await discoverWallet(wallet);
+            if (found) {
+                printDiscovered(found);
+            }
+
         } catch (error) {
             printError(`Failed to restore wallet: ${toErrorMessage(error)}`);
         }
@@ -224,57 +298,57 @@ export const walletRestoreCmd: CommandDef = {
 };
 
 /**
- * Show wallet addresses
- */
-export const walletShowCmd: CommandDef = {
-    name: 'wallet-show',
-    summary: 'Show wallet addresses',
-    usage: 'wallet-show [account_index] [address_count]',
-    handler: async (args: string[]) => {
-        try {
-            const wallet = await openWallet();
-            if (!wallet) return;
-
-            const accountIndex = parseInt(args[0] || '0');
-            const addressCount = parseInt(args[1] || '5');
-
-            printLine('\nWallet Addresses:');
-            printLine('='.repeat(80));
-            printLine(`Account ${accountIndex}:`);
-
-            for (let i = 0; i < addressCount; i++) {
-                const account = wallet.getAccount(accountIndex, i);
-                printLine(`[${i}] Address: ${account.address}`);
-            }
-
-            printLine('='.repeat(80));
-
-        } catch (error) {
-            printError(`Failed to show addresses: ${toErrorMessage(error)}`);
-        }
-    }
-};
-
-/**
- * Check the SBRIT balance and the sequence of a wallet address through the read mirror
+ * wallet-balance: without an argument the total SBRIT of the wallet and the total of each opened account, the sums
+ * over the handed-out addresses; with an address of the wallet, the balance and the sequence of that address.
+ * Read from the mirror. An address is given as the address itself, copied from wallet-addresses.
  */
 export const walletBalanceCmd: CommandDef = {
     name: 'wallet-balance',
-    summary: 'Check wallet balance',
-    usage: 'wallet-balance [account_index] [address_index]',
+    summary: 'The balance of the wallet and of each account, or of one wallet address',
+    usage: 'wallet-balance [address]',
     handler: async (args: string[]) => {
         try {
-            const wallet = await openWallet();
+            const { positional } = parseArgs(args);
+            if (positional.length > 1) {
+                printError('Usage: wallet-balance [address]');
+                return;
+            }
+            if (positional.length === 1 && !validateAddress(positional[0])) {
+                printError(`Invalid address: ${positional[0]}`);
+                return;
+            }
+
+            // The balances come from the one discovery aggregateBalances runs, so the wallet is unlocked without the discovery of openWallet
+            const wallet = await unlockWallet();
             if (!wallet) return;
 
-            const accountIndex = parseInt(args[0] || '0');
-            const addressIndex = parseInt(args[1] || '0');
+            if (positional.length === 1 && !await wallet.getAccountByAddress(positional[0])) {
+                printError(`Address ${positional[0]} is not in this wallet. Use wallet-addresses to list the wallet addresses, or addressbalance for any address.`);
+                return;
+            }
 
-            const info = await wallet.getAccountInfo(accountIndex, addressIndex);
+            const aggregate = await wallet.aggregateBalances();
+            if (positional.length === 1) {
+                const entry = aggregate.addresses.find(item => item.address === positional[0]);
+                if (!entry) {
+                    printError(`Address ${positional[0]} is not in this wallet. Use wallet-addresses to list the wallet addresses, or addressbalance for any address.`);
+                    return;
+                }
+                printLine(`\nAddress:  ${entry.address}`);
+                printLine(`Balance:  ${entry.balances.get(AssetId.SBRIT) ?? '0'} ${AssetId.SBRIT}`);
+                printLine(`Sequence: ${entry.sequence}`);
+                return;
+            }
 
-            printLine(`\nAddress:  ${info.address}`);
-            printLine(`Balance:  ${info.balance} ${AssetId.SBRIT}`);
-            printLine(`Sequence: ${info.sequence}`);
+            const accounts = new Map<number, Decimal>();
+            for (const entry of aggregate.addresses) {
+                accounts.set(entry.accountIndex, (accounts.get(entry.accountIndex) ?? new Decimal(0)).plus(entry.balances.get(AssetId.SBRIT) ?? '0'));
+            }
+            printLine('');
+            for (const [accountIndex, balance] of accounts) {
+                printLine(`${`Account ${accountIndex}:`.padEnd(12)} ${balance.toString()} ${AssetId.SBRIT}`);
+            }
+            printLine(`${'Total:'.padEnd(12)} ${aggregate.totals.get(AssetId.SBRIT) ?? '0'} ${AssetId.SBRIT}`);
 
         } catch (error) {
             printError(`Failed to check balance: ${describeApiError(error)}`);
@@ -283,35 +357,41 @@ export const walletBalanceCmd: CommandDef = {
 };
 
 /**
- * List tracked wallet addresses
+ * wallet-addresses: every handed-out address of every opened account, with its account, its balance and its
+ * label. An address is copied from this list where a command takes one. The balances are read from the mirror;
+ * while it does not answer the addresses are listed without them, so the list is there offline too.
  */
 export const walletAddressesCmd: CommandDef = {
     name: 'wallet-addresses',
-    summary: 'List tracked wallet addresses',
+    summary: 'List the addresses of the wallet with their account, balance and label',
     usage: 'wallet-addresses',
     handler: async () => {
         try {
-            const wallet = await openWallet();
+            // The balances come from the one discovery aggregateBalances runs, so the wallet is unlocked without the discovery of openWallet
+            const wallet = await unlockWallet();
             if (!wallet) return;
 
+            const balances = new Map<string, string>();
+            try {
+                for (const entry of (await wallet.aggregateBalances()).addresses) {
+                    balances.set(entry.address, entry.balances.get(AssetId.SBRIT) ?? '0');
+                }
+            } catch (error) {
+                printNote(`The balances are not shown: ${describeApiError(error)}`);
+            }
             const addresses = await wallet.listKnownAddresses();
 
-            if (addresses.length === 0) {
-                printLine('No addresses have been generated yet.');
-                return;
-            }
-
-            printLine('\nTracked Addresses:');
-            printLine('='.repeat(84));
-            printLine(`Acct  Idx  ${'Address'.padEnd(52)}  Label`);
-            printLine('-'.repeat(84));
+            printLine('\nWallet addresses:');
+            printLine('='.repeat(104));
+            printLine(`Acct  Idx  ${'Address'.padEnd(52)}  ${'Balance'.padStart(18)}  Label`);
+            printLine('-'.repeat(104));
 
             for (const entry of addresses) {
                 const labelText = entry.label ?? '-';
-                printLine(`${entry.accountIndex.toString().padStart(4)}  ${entry.addressIndex.toString().padStart(3)}  ${entry.address.padEnd(52)}  ${labelText}`);
+                printLine(`${entry.accountIndex.toString().padStart(4)}  ${entry.addressIndex.toString().padStart(3)}  ${entry.address.padEnd(52)}  ${(balances.get(entry.address) ?? '-').padStart(18)}  ${labelText}`);
             }
 
-            printLine('='.repeat(84));
+            printLine('='.repeat(104));
         } catch (error) {
             printError(`Failed to list addresses: ${toErrorMessage(error)}`);
         }
@@ -319,23 +399,28 @@ export const walletAddressesCmd: CommandDef = {
 };
 
 /**
- * Generate new address
+ * wallet-new-address: the next address of the latest opened account, with an optional label. The account is not
+ * named: once a later account is opened, new addresses are made in it. The SDK refuses a new address while the
+ * gap limit of addresses that wait for a payment is reached.
  */
 export const walletNewAddressCmd: CommandDef = {
     name: 'wallet-new-address',
-    summary: 'Generate a new address in your wallet',
-    usage: 'wallet-new-address [account_index] [--label <label>]',
+    summary: 'Make the next address of the wallet, in its latest account',
+    usage: 'wallet-new-address [--label <label>]',
     handler: async (args: string[]) => {
         try {
             const { positional, options } = parseArgs(args);
-            const accountIndex = positional.length > 0 ? parseInt(positional[0]) || 0 : 0;
+            if (positional.length > 0) {
+                printError('Usage: wallet-new-address [--label <label>]  (no account number is given: the address is made in the latest account)');
+                return;
+            }
             const label = options.has('label') && options.get('label') !== 'true' ? options.get('label') : undefined;
 
             const wallet = await openWallet();
             if (!wallet) return;
 
             printLine('Generating new address...');
-            const result = await wallet.getNextAddress(accountIndex, label);
+            const result = await wallet.getNextAddress(label);
 
             printLine('\n' + '='.repeat(60));
             printLine('New address generated successfully!');
@@ -349,7 +434,37 @@ export const walletNewAddressCmd: CommandDef = {
             printLine('='.repeat(60));
 
         } catch (error) {
-            printError(`Failed to generate new address: ${toErrorMessage(error)}`);
+            printError(`wallet-new-address ${describeWalletError(error)}`);
+        }
+    }
+};
+
+/**
+ * wallet-add-account: open the next account of the wallet, the one after the latest, and print its first address.
+ * It takes no argument: nobody names an account number. The SDK refuses it while the latest account has not
+ * received a payment, so a wallet restored from its phrase finds every account again.
+ */
+export const walletAddAccountCmd: CommandDef = {
+    name: 'wallet-add-account',
+    summary: 'Open the next account of the wallet',
+    usage: 'wallet-add-account',
+    handler: async (args: string[]) => {
+        try {
+            if (args.length > 0) {
+                printError('Usage: wallet-add-account  (no account number is given: the next account is opened)');
+                return;
+            }
+
+            const wallet = await openWallet();
+            if (!wallet) return;
+
+            const first = await wallet.addAccount();
+            printLine(`\nAccount ${first.accountIndex} opened`);
+            printLine(`Address:  ${first.address}`);
+            printLine('New addresses of the wallet are made in this account from now on.');
+
+        } catch (error) {
+            printError(`wallet-add-account ${describeWalletError(error)}`);
         }
     }
 };
@@ -602,42 +717,104 @@ export const listTransactionsCmd: CommandDef = {
 };
 
 /**
- * wallet-transactions: the most recent transactions of one wallet address as a table, newest first
+ * The rows of one transaction in the table of the whole wallet: one row per balance change of a wallet address,
+ * with the account of that address. The category, the amount without the fee and the fee are those of
+ * listtransactions (walletTransactionEntries), which answers one entry per balance change in the same order.
+ * @param record One transaction of the mirror's answer, with its balance changes
+ * @param accounts The account index of each wallet address, by address
+ */
+function walletTransactionRows(record: WalletTransactionRecord, accounts: Map<string, number>): string[] {
+    const time = new Date(record.timestamp).toISOString().replace('T', ' ').slice(0, 19);
+    return walletTransactionEntries(record, new Map()).map((entry, index) => {
+        const own = record.balanceChanges[index].address;
+        const what = record.method ? `call ${record.method}` : entry.category;
+        return `${time.padEnd(19)}  ${String(accounts.get(own) ?? '-').padStart(4)}  ${what.padEnd(14)} ${own.padEnd(52)} ${entry.amount.padStart(16)}  ${record.txid}`;
+    });
+}
+
+const WALLET_TRANSACTIONS_USAGE = 'wallet-transactions [address] [--count <n>]';
+
+/**
+ * wallet-transactions: the most recent transactions as a table, newest first. Without an argument those of the
+ * whole wallet, every handed-out address of every opened account, one row per balance change of a wallet address
+ * with its account; with an address of the wallet, those of that address. An address is given as the address
+ * itself, copied from wallet-addresses.
  */
 export const walletTransactionsCmd: CommandDef = {
     name: 'wallet-transactions',
-    summary: 'List the most recent transactions of a wallet address',
-    usage: 'wallet-transactions [account_index] [address_index] [--count <n>]',
+    summary: 'List the most recent transactions of the wallet, or of one wallet address',
+    usage: WALLET_TRANSACTIONS_USAGE,
     handler: async (args: string[]) => {
         try {
             const { positional, options } = parseArgs(args);
-            const count = options.has('count') ? parseInt(options.get('count') as string) : 20;
-            if (!Number.isInteger(count) || count < 1) {
+            if (positional.length > 1) {
+                printError(`Usage: ${WALLET_TRANSACTIONS_USAGE}`);
+                return;
+            }
+            const count = options.has('count') ? wholeNumber(options.get('count') as string) : 20;
+            if (count === null || count < 1) {
                 printError('--count must be a positive integer');
+                return;
+            }
+            if (positional.length === 1 && !validateAddress(positional[0])) {
+                printError(`Invalid address: ${positional[0]}`);
                 return;
             }
 
             const wallet = await openWallet();
             if (!wallet) return;
 
-            const accountIndex = parseInt(positional[0] || '0');
-            const addressIndex = parseInt(positional[1] || '0');
-            const account = wallet.getAccount(accountIndex, addressIndex);
+            if (positional.length === 1) {
+                const address = positional[0];
+                if (!await wallet.getAccountByAddress(address)) {
+                    printError(`Address ${address} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
+                    return;
+                }
+                const transactions = await fetchTransactions(address, count);
+                if (transactions.length === 0) {
+                    printLine(`No transactions for ${address}`);
+                    return;
+                }
 
-            const transactions = await fetchTransactions(account.address, count);
-            if (transactions.length === 0) {
-                printLine(`No transactions for ${account.address}`);
+                printLine(`\nTransactions of ${address}, newest first:`);
+                printLine('='.repeat(156));
+                printLine(`${'Time (UTC)'.padEnd(19)}  ${'Direction'.padEnd(14)} ${'Counterparty'.padEnd(52)} ${'Amount'.padStart(14)}  Transaction ID`);
+                printLine('-'.repeat(156));
+                for (const tx of transactions) {
+                    printLine(formatTransactionRow(tx, address));
+                }
+                printLine('='.repeat(156));
                 return;
             }
 
-            printLine(`\nTransactions of ${account.address}, newest first:`);
-            printLine('='.repeat(156));
-            printLine(`${'Time (UTC)'.padEnd(19)}  ${'Direction'.padEnd(14)} ${'Counterparty'.padEnd(52)} ${'Amount'.padStart(14)}  Transaction ID`);
-            printLine('-'.repeat(156));
-            for (const tx of transactions) {
-                printLine(formatTransactionRow(tx, account.address));
+            // The whole wallet: the newest count transactions of all its addresses, a page at a time
+            const known = await wallet.listKnownAddresses();
+            const accounts = new Map<string, number>();
+            for (const entry of known) {
+                accounts.set(entry.address, entry.accountIndex);
             }
-            printLine('='.repeat(156));
+            const records: WalletTransactionRecord[] = [];
+            let before: string | undefined;
+            do {
+                const page = await fetchWalletTransactions(known.map(entry => entry.address), Math.min(HISTORY_PAGE_SIZE, count - records.length), before);
+                records.push(...page.transactions);
+                before = page.transactions.length > 0 && page.next ? page.next : undefined;
+            } while (before !== undefined && records.length < count);
+            if (records.length === 0) {
+                printLine('No transactions for the addresses of this wallet');
+                return;
+            }
+
+            printLine('\nTransactions of the wallet, newest first:');
+            printLine('='.repeat(180));
+            printLine(`${'Time (UTC)'.padEnd(19)}  Acct  ${'What'.padEnd(14)} ${'Wallet address'.padEnd(52)} ${'Amount'.padStart(16)}  Transaction ID`);
+            printLine('-'.repeat(180));
+            for (const record of records.slice(0, count)) {
+                for (const row of walletTransactionRows(record, accounts)) {
+                    printLine(row);
+                }
+            }
+            printLine('='.repeat(180));
 
         } catch (error) {
             printError(`Failed to list transactions: ${describeApiError(error)}`);
@@ -785,37 +962,26 @@ export const getBlockCountCmd: CommandDef = {
 };
 
 /**
- * Find the used addresses of account 0 on the read mirror and record them as tracked, so that the wallet's
- * total and its address list include them; the step after wallet-restore
+ * wallet-discover: run the address discovery now and show the used addresses of every account. The discovery is
+ * the SDK's and runs by itself whenever the wallet is opened, so this is a manual refresh, for a shell that has
+ * been open for a while; it is not a required step. Here a discovery that cannot be made is an error.
  */
 export const walletDiscoverCmd: CommandDef = {
     name: 'wallet-discover',
-    summary: 'Find the used addresses of the wallet and track them',
-    usage: 'wallet-discover [max_addresses]',
+    summary: 'Find the used addresses of the wallet again and show them',
+    usage: 'wallet-discover',
     handler: async (args: string[]) => {
         try {
-            const maxAddresses = parseInt(args[0] || '20');
-            if (!Number.isInteger(maxAddresses) || maxAddresses < 1) {
-                printError('max_addresses must be a positive integer');
+            if (args.length > 0) {
+                printError('Usage: wallet-discover  (it takes no argument: every account is searched)');
                 return;
             }
 
-            const wallet = await openWallet();
+            // Unlocked without the discovery of openWallet: it is made here once, and its failure is reported
+            const wallet = await unlockWallet();
             if (!wallet) return;
 
-            const accounts = await wallet.discoverAccounts(0, maxAddresses);
-            if (accounts.length === 0) {
-                printLine(`No used address among the first ${maxAddresses} addresses of account 0`);
-                return;
-            }
-
-            printLine('\nDiscovered addresses:');
-            printLine('='.repeat(80));
-            for (const account of accounts) {
-                printLine(`[${account.index}] ${account.address}  ${account.balances.get(AssetId.SBRIT) ?? '0'} ${AssetId.SBRIT}  sequence ${account.sequence}`);
-            }
-            printLine('='.repeat(80));
-            printLine(`${accounts.length} used address(es) found; addresses 0 to ${accounts[accounts.length - 1].index} of account 0 are tracked`);
+            printDiscovered(await wallet.discover());
         } catch (error) {
             printError(`Failed to discover addresses: ${describeApiError(error)}`);
         }
@@ -941,6 +1107,13 @@ export const walletImportCmd: CommandDef = {
             const wallet = await HDWallet.initialize(password);
             printLine('Wallet imported successfully!');
             printLine(`Your first address: ${wallet.getAccount(0, 0).address}`);
+
+            // The backup may be older than the wallet's last payment: the used addresses are found on the mirror at once
+            printLine('Looking for the used addresses of the wallet...');
+            const found = await discoverWallet(wallet);
+            if (found) {
+                printDiscovered(found);
+            }
         } catch (error) {
             printError(`Failed to import the wallet: ${toErrorMessage(error)}`);
         }
@@ -956,7 +1129,7 @@ export const walletImportCmd: CommandDef = {
 const AMOUNT_DECIMALS = 8;
 
 /**
- * getbalance: the wallet's total SBRIT, the sum over the tracked addresses, one mirror read per address
+ * getbalance: the wallet's total SBRIT, the sum over the tracked addresses, from the one address discovery of aggregateBalances
  */
 export const getBalanceCmd: CommandDef = {
     name: 'getbalance',
@@ -964,7 +1137,7 @@ export const getBalanceCmd: CommandDef = {
     usage: 'getbalance',
     handler: async () => {
         try {
-            const wallet = await openWallet();
+            const wallet = await unlockWallet();
             if (!wallet) return;
 
             const aggregate = await wallet.aggregateBalances();
@@ -976,7 +1149,8 @@ export const getBalanceCmd: CommandDef = {
 };
 
 /**
- * getnewaddress: the next unused address of account 0, with an optional label
+ * getnewaddress: the next address of the wallet, in its latest opened account, with an optional label; the answer
+ * is the address alone. The same address wallet-new-address makes, refused by the same rule of the SDK.
  */
 export const getNewAddressCmd: CommandDef = {
     name: 'getnewaddress',
@@ -990,10 +1164,10 @@ export const getNewAddressCmd: CommandDef = {
             const wallet = await openWallet();
             if (!wallet) return;
 
-            const result = await wallet.getNextAddress(0, label);
+            const result = await wallet.getNextAddress(label);
             printLine(result.address);
         } catch (error) {
-            printError(`getnewaddress failed: ${toErrorMessage(error)}`);
+            printError(`getnewaddress ${describeWalletError(error)}`);
         }
     }
 };
@@ -1490,7 +1664,7 @@ export const setLabelCmd: CommandDef = {
                 printError(`Address ${address} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
                 return;
             }
-            await wallet.setAddressLabel(address, label, found.accountIndex, found.addressIndex);
+            await wallet.setAddressLabel(address, label);
         } catch (error) {
             printError(`setlabel failed: ${toErrorMessage(error)}`);
         }
@@ -1531,10 +1705,10 @@ export const walletPassphraseChangeCmd: CommandDef = {
 export const walletCommands: CommandDef[] = [
     walletCreateCmd,
     walletRestoreCmd,
-    walletShowCmd,
     walletBalanceCmd,
     walletAddressesCmd,
     walletNewAddressCmd,
+    walletAddAccountCmd,
     sendToAddressCmd,
     listTransactionsCmd,
     walletTransactionsCmd,

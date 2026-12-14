@@ -5,27 +5,34 @@
 // directory, the singleton session, and balances read from the read mirror's public API through the
 // SDK's client. It is the node's wallet/Wallet.ts with the node's storage replaced by the mirror's API.
 //
-// A key pair belongs to a signature scheme. The wallet derives every key with WALLET_SCHEME, from the account
-// index and the address index; how the scheme derives a secret from the seed is the SDK's rule, not the CLI's.
+// A key pair belongs to a signature scheme. A wallet has one scheme, the scheme field of its wallet file, and
+// derives every key with it: the SDK's DEFAULT_WALLET_SCHEME for a new wallet and for one restored from its phrase.
+// The CLI states no scheme of its own; how the scheme derives a secret from the seed is the SDK's rule.
+//
+// Accounts and addresses are made in sequence by the SDK: discoverAddresses finds the used addresses,
+// nextWalletAddress hands out the next address of the latest opened account, addWalletAccount opens the next
+// account, findWalletAccount gives the key pair of an address. Nothing of that is implemented here: this class
+// stores the metadata those functions return in the wallet file.
 //
 
 import {
-    generateMnemonic, validateMnemonic, normalizeMnemonic, seedFromMnemonic, deriveFromSeed,
-    createWalletFile, openWalletFile, changeWalletPassword, validatePassword,
-    trackedAccounts, knownAddressIndexes, addressSearchBound, withNextAddress, withAddressLabel, addressLabel
+    generateMnemonic, validateMnemonic, normalizeMnemonic, seedFromMnemonic, deriveFromSeed, findWalletAccount,
+    createWalletFile, openWalletFile, changeWalletPassword, validatePassword, DEFAULT_WALLET_SCHEME,
+    trackedAccounts, knownAddressIndexes, withAddressLabel, addressLabel
 } from 'streembit-bc-sdk';
-import type { WalletData, WalletMetadata, DerivedAccount } from 'streembit-bc-sdk';
-import { fetchAccount } from 'streembit-bc-sdk/api';
-import type { AccountInfo } from 'streembit-bc-sdk/api';
-import { AssetId, SCHEME_SECP256K1 } from 'streembit-bc-types';
+import type { WalletData, WalletMetadata, DerivedAccount, WalletAccount, WalletAddress } from 'streembit-bc-sdk';
+import { discoverAddresses, nextWalletAddress, addWalletAccount } from 'streembit-bc-sdk/api';
+import type { DiscoveredAddress } from 'streembit-bc-sdk/api';
+import { AssetId } from 'streembit-bc-types';
+import type { SignatureScheme } from 'streembit-bc-types';
 import Decimal from 'decimal.js';
 import { Network, WalletPath } from './config';
 import { logger } from './log';
 import { writeJsonToFile, readJsonFromFile, fileExists, ensureDir, withFileLock, keepReplacedCopy } from './files';
 import * as path from 'node:path';
 
-/** The signature scheme of the wallet's keys: every address of the wallet is derived with it */
-export const WALLET_SCHEME = SCHEME_SECP256K1;
+/** How long a change of the wallet file that needs a read of the chain is tried again while another streembit-cli process keeps changing the file in between */
+const CHAIN_CHANGE_WAIT_MS = 30000;
 
 export class HDWallet {
     // Singleton instance
@@ -34,11 +41,14 @@ export class HDWallet {
 
     private readonly mnemonic: string;
     private readonly seed: Uint8Array;
+    // The signature scheme of the wallet's keys: the scheme field of the wallet file, the SDK's default for a wallet that has no file yet
+    private readonly scheme: SignatureScheme;
     private walletPath?: string;  // Store the wallet file path
     private walletMetadata?: WalletMetadata;  // Cache metadata
 
     // Make constructor private to enforce singleton pattern
-    private constructor(mnemonic?: string, passphrase: string = '') {
+    private constructor(scheme: SignatureScheme, mnemonic?: string, passphrase: string = '') {
+        this.scheme = scheme;
         if (mnemonic) {
             if (!validateMnemonic(mnemonic)) {
                 throw new Error('Invalid mnemonic phrase');
@@ -103,8 +113,8 @@ export class HDWallet {
             throw new Error(validation.error);
         }
 
-        // Create new wallet instance
-        const wallet = new HDWallet(mnemonic, passphrase);
+        // Create new wallet instance: a new wallet, and one restored from its phrase, has the SDK's default scheme
+        const wallet = new HDWallet(DEFAULT_WALLET_SCHEME, mnemonic, passphrase);
 
         // Store instance and password
         HDWallet.instance = wallet;
@@ -154,66 +164,9 @@ export class HDWallet {
      */
     getAccount(accountIndex: number = 0, addressIndex: number = 0): DerivedAccount {
         try {
-            return deriveFromSeed(this.seed, WALLET_SCHEME, accountIndex, addressIndex);
+            return deriveFromSeed(this.seed, this.scheme, accountIndex, addressIndex);
         } catch (error) {
             logger.error('Failed to derive account', { accountIndex, addressIndex, error });
-            throw error;
-        }
-    }
-
-    /**
-     * Balance and sequence of an account's address, from the read mirror
-     * @param accountIndex HD account index
-     * @param addressIndex HD address index
-     * @returns The mirror's account record: address, SBRIT balance, current sequence
-     */
-    async getAccountInfo(accountIndex: number, addressIndex: number): Promise<AccountInfo> {
-        const account = this.getAccount(accountIndex, addressIndex);
-        logger.debug('Fetching account from the read mirror', { accountIndex, addressIndex, address: account.address });
-        return fetchAccount(account.address);
-    }
-
-    /**
-     * Get all balances for an account
-     * The public API answers the SBRIT balance; the map has that one entry
-     * @param accountIndex HD account index
-     * @param addressIndex HD address index
-     * @returns Map of asset to balance
-     */
-    async getAccountBalances(
-        accountIndex: number,
-        addressIndex: number
-    ): Promise<Map<string, string>> {
-        try {
-            const info = await this.getAccountInfo(accountIndex, addressIndex);
-            return new Map([[AssetId.SBRIT, info.balance]]);
-        } catch (error) {
-            logger.error('Failed to fetch account balances', { accountIndex, addressIndex, error });
-            throw error;
-        }
-    }
-
-    /**
-     * Check balance for specific asset
-     * @param accountIndex HD account index
-     * @param addressIndex HD address index
-     * @param asset Asset to check; SBRIT in Phase 1
-     * @returns Balance as decimal string
-     */
-    async checkBalance(
-        accountIndex: number,
-        addressIndex: number,
-        asset: AssetId = AssetId.SBRIT
-    ): Promise<string> {
-        if (asset !== AssetId.SBRIT) {
-            throw new Error(`Balances in ${asset} are not available`);
-        }
-        try {
-            const info = await this.getAccountInfo(accountIndex, addressIndex);
-            logger.debug('Balance retrieved', { address: info.address, asset, balance: info.balance });
-            return info.balance;
-        } catch (error) {
-            logger.error('Failed to check balance', { accountIndex, addressIndex, asset, error });
             throw error;
         }
     }
@@ -251,7 +204,9 @@ export class HDWallet {
     }
 
     /**
-     * Aggregate balances across all known addresses
+     * The balances of all tracked addresses, from one address discovery: discover() finds the used addresses with
+     * their balance and sequence and stores what it found, and a tracked address that is not among them is unused,
+     * balance 0 and sequence 0. No address is read a second time
      * @returns Totals per asset and per-address breakdown
      */
     async aggregateBalances(): Promise<{
@@ -262,8 +217,10 @@ export class HDWallet {
             address: string;
             label?: string;
             balances: Map<string, string>;
+            sequence: number;
         }>;
     }> {
+        const used = new Map((await this.discover()).map(entry => [entry.address, entry]));
         const knownAddresses = await this.listKnownAddresses();
         let total = new Decimal(0);
         const addressSummaries: Array<{
@@ -272,15 +229,17 @@ export class HDWallet {
             address: string;
             label?: string;
             balances: Map<string, string>;
+            sequence: number;
         }> = [];
 
         for (const entry of knownAddresses) {
-            const info = await fetchAccount(entry.address);
+            const balance = used.get(entry.address)?.balance ?? '0';
             addressSummaries.push({
                 ...entry,
-                balances: new Map([[AssetId.SBRIT, info.balance]])
+                balances: new Map([[AssetId.SBRIT, balance]]),
+                sequence: used.get(entry.address)?.sequence ?? 0
             });
-            total = total.plus(info.balance);
+            total = total.plus(balance);
         }
 
         return {
@@ -290,56 +249,33 @@ export class HDWallet {
     }
 
     /**
-     * Discover used addresses of account 0
-     * Asks the read mirror for each address index in the range; an address is used when it holds a balance
-     * or has sent a transaction (sequence above 0). The used addresses are recorded as tracked in the wallet file
-     * @param startIndex Starting address index
-     * @param limit Maximum number of addresses to check
-     * @returns Array of used addresses with their balances
+     * Find the used addresses of the wallet on the read mirror with the SDK's discoverAddresses: every account in
+     * its order until one has no used address, each account until the gap limit of unused addresses in a row.
+     * The metadata the SDK returns is stored in the wallet file, so a used address is tracked from then on
+     * @returns The used addresses, each with its account index, address index, balance and sequence
      */
-    async discoverAccounts(
-        startIndex: number = 0,
-        limit: number = 20
-    ): Promise<Array<{
-        index: number;
-        address: string;
-        balances: Map<string, string>;
-        sequence: number;
-    }>> {
-        try {
-            logger.debug('Starting account discovery', { startIndex, limit });
+    async discover(): Promise<DiscoveredAddress[]> {
+        logger.debug('Starting address discovery');
+        const addresses = await this.changeMetadataFromChain(async metadata => {
+            const found = await discoverAddresses(this.seed, this.scheme, metadata);
+            return { metadata: found.metadata, value: found.addresses };
+        });
+        logger.debug('Address discovery completed', { found: addresses.length });
+        return addresses;
+    }
 
-            const accounts = [];
-
-            for (let i = startIndex; i < startIndex + limit; i++) {
-                const account = this.getAccount(0, i); // Account 0, address index i
-                const info = await fetchAccount(account.address);
-
-                if (new Decimal(info.balance).gt(0) || info.sequence > 0) {
-                    logger.debug('Found used address', { index: i, address: account.address, balance: info.balance, sequence: info.sequence });
-                    accounts.push({
-                        index: i,
-                        address: account.address,
-                        balances: new Map([[AssetId.SBRIT, info.balance]]),
-                        sequence: info.sequence
-                    });
-                }
-            }
-
-            // Record what was found: the tracked range of account 0 is extended to the highest used address, keeping
-            // its label, so that the wallet's total and its address list include the discovered addresses
-            if (accounts.length > 0) {
-                const highest = accounts[accounts.length - 1];
-                await this.changeMetadata(metadata => withAddressLabel(metadata, highest.address, addressLabel(metadata, highest.address), 0, highest.index));
-            }
-
-            logger.debug('Account discovery completed', { startIndex, limit, foundAccounts: accounts.length });
-
-            return accounts;
-        } catch (error) {
-            logger.error('Failed to discover accounts', { startIndex, limit, error });
-            throw error;
-        }
+    /**
+     * Open the next account of the wallet, the one after the latest, with the SDK's addWalletAccount, and record it
+     * in the wallet file. The SDK refuses it with a WalletRuleError while the latest account has no used address
+     * @returns The first address of the new account, with its account and address index
+     */
+    async addAccount(): Promise<WalletAddress> {
+        const address = await this.changeMetadataFromChain(async metadata => {
+            const added = await addWalletAccount(this.seed, this.scheme, metadata);
+            return { metadata: added.metadata, value: added.address };
+        });
+        logger.info('New account opened', { accountIndex: address.accountIndex, address: address.address });
+        return address;
     }
 
     /**
@@ -367,7 +303,7 @@ export class HDWallet {
             await ensureDir(walletDir);
 
             // The SDK validates the password and the phrase and seals the file
-            const walletData = await createWalletFile(this.mnemonic, password, { network: Network(), metadata: {} });
+            const walletData = await createWalletFile(this.mnemonic, password, { network: Network(), scheme: this.scheme, metadata: {} });
 
             // Write to file, under the wallet file lock: not in the middle of another process's change to the file it
             // replaces. A wallet file that is already there holds another recovery phrase: it is never lost to a
@@ -405,12 +341,12 @@ export class HDWallet {
 
         logger.debug('Loading wallet from file', { path: walletPath });
 
-        // Read wallet file; the SDK checks the password policy, the version and the key derivation
+        // Read wallet file; the SDK checks the password policy, the version, the scheme and the key derivation
         const walletData: WalletData = await readJsonFromFile(walletPath);
         const mnemonic = await openWalletFile(walletData, password);
 
-        // Create wallet instance
-        const wallet = new HDWallet(mnemonic, passphrase);
+        // Create wallet instance with the scheme the file records: a file without one was refused above
+        const wallet = new HDWallet(walletData.scheme, mnemonic, passphrase);
 
         // Set the wallet path for future operations
         wallet.setWalletPath(walletPath);
@@ -521,20 +457,6 @@ export class HDWallet {
     }
 
     /**
-     * Export wallet data for backup (still encrypted)
-     * @returns Encrypted wallet data as JSON string
-     */
-    async exportEncrypted(password: string): Promise<string> {
-        try {
-            const exportData = await createWalletFile(this.mnemonic, password, { network: Network() });
-            return JSON.stringify(exportData, null, 2);
-        } catch (error) {
-            logger.error('Failed to export wallet', { error });
-            throw error;
-        }
-    }
-
-    /**
      * Export mnemonic phrase (requires password verification)
      * This is a security-sensitive operation that returns the wallet's seed phrase
      * @param password Password to verify wallet ownership
@@ -611,131 +533,108 @@ export class HDWallet {
     }
 
     /**
-     * Set or clear a label for a specific address
-     * @param address Wallet address
-     * @param label Optional label (omit or empty to remove)
-     * @param accountIndex Optional account index to ensure metadata tracking
-     * @param addressIndex Optional address index to ensure metadata tracking
+     * Change the metadata in the wallet file with a function of the SDK that reads the chain: the discovery, the
+     * next address and the next account. Such a read takes too long to hold the wallet file lock, which another
+     * process takes over once it is older than its stale age. So the file is read, the SDK function runs without
+     * the lock, and the metadata it returns is written under the lock only when the file is still what was read.
+     * When another streembit-cli process changed the file in between, the step is made again from what the file
+     * holds now: two processes that ask for a new address at the same time get two different addresses.
+     * An error of the function, a WalletRuleError or an ApiError, is thrown as it came, and nothing is written
+     * @param compute Returns the metadata to store and the value to answer, from the metadata the file holds
+     * @param filepath Optional custom filepath
+     * @returns The value compute answered
      */
-    async setAddressLabel(
-        address: string,
-        label?: string,
-        accountIndex?: number,
-        addressIndex?: number
-    ): Promise<void> {
-        await this.changeMetadata(metadata => withAddressLabel(metadata, address, label, accountIndex, addressIndex));
+    private async changeMetadataFromChain<T>(compute: (metadata: WalletMetadata) => Promise<{ metadata: WalletMetadata; value: T }>, filepath?: string): Promise<T> {
+        const walletPath = filepath || this.walletPath || HDWallet.getDefaultWalletPath();
+        const deadline = Date.now() + CHAIN_CHANGE_WAIT_MS;
+        for (;;) {
+            const read = JSON.stringify(await readJsonFromFile<WalletData>(walletPath));
+            const metadata: WalletMetadata = (JSON.parse(read) as WalletData).metadata || {};
+            const computed = await compute(metadata);
+            if (JSON.stringify(computed.metadata) === JSON.stringify(metadata)) {
+                // Nothing to store: a discovery that found no address beyond the tracked ones
+                return computed.value;
+            }
+            const stored = await withFileLock(walletPath, async () => {
+                const walletData: WalletData = await readJsonFromFile(walletPath);
+                if (JSON.stringify(walletData) !== read) {
+                    return false;
+                }
+                walletData.metadata = computed.metadata;
+                await writeJsonToFile(walletPath, walletData);
+                this.walletMetadata = computed.metadata;
+                return true;
+            });
+            if (stored) {
+                logger.debug('Metadata updated from the chain', { path: walletPath });
+                return computed.value;
+            }
+            if (Date.now() > deadline) {
+                throw new Error(`The wallet file ${walletPath} was changed by another streembit-cli process each time for ${CHAIN_CHANGE_WAIT_MS / 1000} seconds: nothing was changed here, try again`);
+            }
+        }
     }
 
     /**
-     * Get the next available address for an account
-     * Automatically tracks the last used index to prevent address reuse
-     * @param accountIndex HD account index (default: 0)
-     * @param label Optional label for the address
-     * @returns Object containing the new address, its index, and account details
+     * Set or clear a label for a specific address. A label is a note on an address: it hands out no address
+     * @param address Wallet address
+     * @param label Optional label (omit or empty to remove)
      */
-    async getNextAddress(
-        accountIndex: number = 0,
-        label?: string
-    ): Promise<{
+    async setAddressLabel(address: string, label?: string): Promise<void> {
+        await this.changeMetadata(metadata => withAddressLabel(metadata, address, label));
+    }
+
+    /**
+     * Get the next address of the wallet: the next address of the latest opened account, handed out by the SDK's
+     * nextWalletAddress and recorded in the wallet file. Nobody names the account. The SDK refuses it with a
+     * WalletRuleError when the gap limit of unused addresses already lies after the account's last used address
+     * @param label Optional label for the address
+     * @returns Object containing the new address, its index, and its account
+     */
+    async getNextAddress(label?: string): Promise<{
         address: string;
         index: number;
         accountIndex: number;
         label?: string;
     }> {
-        try {
-            logger.debug('Getting next address for account', { accountIndex, hasLabel: !!label });
+        logger.debug('Getting next address of the latest account', { hasLabel: !!label });
 
-            // The next index is taken and recorded in one step under the wallet file lock, from what the file holds
-            // at that moment: two processes asking at the same time get two different addresses
-            let taken: { addressIndex: number; address: string } | undefined;
-            await this.changeMetadata(metadata => {
-                const next = withNextAddress(metadata, accountIndex);
-                const derived = this.getAccount(accountIndex, next.addressIndex);
-                taken = { addressIndex: next.addressIndex, address: derived.address };
-                return label ? withAddressLabel(next.metadata, derived.address, label) : next.metadata;
-            });
-            if (!taken) {
-                throw new Error('The next address was not recorded in the wallet file');
-            }
-            const next = { addressIndex: taken.addressIndex };
-            const account = { address: taken.address };
+        // The address and its label are recorded in one write, from what the file holds at that moment
+        const next = await this.changeMetadataFromChain(async metadata => {
+            const opened = trackedAccounts(metadata);
+            const handedOut = await nextWalletAddress(this.seed, this.scheme, metadata, opened[opened.length - 1]);
+            return { metadata: label ? withAddressLabel(handedOut.metadata, handedOut.address.address, label) : handedOut.metadata, value: handedOut.address };
+        });
 
-            logger.info('New address generated', { accountIndex, addressIndex: next.addressIndex, address: account.address, label });
+        logger.info('New address generated', { accountIndex: next.accountIndex, addressIndex: next.addressIndex, address: next.address, label });
 
-            const result: {
-                address: string;
-                index: number;
-                accountIndex: number;
-                label?: string;
-            } = {
-                address: account.address,
-                index: next.addressIndex,
-                accountIndex
-            };
+        const result: {
+            address: string;
+            index: number;
+            accountIndex: number;
+            label?: string;
+        } = {
+            address: next.address,
+            index: next.addressIndex,
+            accountIndex: next.accountIndex
+        };
 
-            if (label) {
-                result.label = label;
-            }
-
-            return result;
-        } catch (error) {
-            logger.error('Failed to get next address', { accountIndex, error });
-            throw error;
+        if (label) {
+            result.label = label;
         }
+
+        return result;
     }
 
     /**
-     * Get label for an address
-     * @param address The address to get the label for
-     * @returns The label or undefined if not set
-     */
-    async getAddressLabel(address: string): Promise<string | undefined> {
-        try {
-            const metadata = await this.loadMetadata();
-            return addressLabel(metadata, address);
-        } catch (error) {
-            logger.error('Failed to get address label', { address, error });
-            return undefined;
-        }
-    }
-
-    /**
-     * Get account details by address
-     * Searches each tracked account up to its last tracked index plus the gap limit
+     * The key pair of an address of the wallet, found by the SDK's findWalletAccount over the accounts the wallet
+     * file tracks, each up to its last tracked index plus the gap limit
      * @param targetAddress The address to search for
      * @returns The key pair of the address with its account and address index, or null if not found
      */
-    async getAccountByAddress(targetAddress: string): Promise<(DerivedAccount & { accountIndex: number; addressIndex: number }) | null> {
-        try {
-            logger.debug('Searching for account by address', { targetAddress });
-
-            const metadata = await this.loadMetadata();
-
-            for (const accountIndex of trackedAccounts(metadata)) {
-                const maxIndex = addressSearchBound(metadata, accountIndex);
-
-                for (let addressIndex = 0; addressIndex <= maxIndex; addressIndex++) {
-                    const account = this.getAccount(accountIndex, addressIndex);
-
-                    if (account.address === targetAddress) {
-                        logger.debug('Address found', { accountIndex, addressIndex });
-
-                        return {
-                            ...account,
-                            accountIndex,
-                            addressIndex
-                        };
-                    }
-                }
-            }
-
-            logger.debug('Address not found in wallet', { targetAddress });
-            return null;
-
-        } catch (error) {
-            logger.error('Failed to get account by address', { targetAddress, error });
-            throw new Error(`Failed to get account by address for ${targetAddress} error: ${(error as Error).message}`);
-        }
+    async getAccountByAddress(targetAddress: string): Promise<WalletAccount | null> {
+        const metadata = await this.loadMetadata();
+        return findWalletAccount(this.seed, this.scheme, metadata, targetAddress);
     }
 
     /**
@@ -744,14 +643,5 @@ export class HDWallet {
      */
     private setWalletPath(filepath: string): void {
         this.walletPath = filepath;
-    }
-
-    /**
-     * Create a temporary wallet instance for testing purposes ONLY
-     * This bypasses the singleton pattern and should NEVER be used in production
-     * @internal
-     */
-    static __createForTesting(mnemonic?: string, passphrase: string = ''): HDWallet {
-        return new HDWallet(mnemonic, passphrase);
     }
 }
