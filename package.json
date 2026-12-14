@@ -46,8 +46,8 @@
   "dependencies": {
     "chalk": "4.1.2",
     "decimal.js": "10.6.0",
-    "streembit-bc-sdk": "file:../streembit-bc-sdk",
-    "streembit-bc-types": "file:../streembit-bc-types"
+    "streembit-bc-sdk": "1.0.10",
+    "streembit-bc-types": "1.0.10"
   },
   "devDependencies": {
     "@types/node": "26.6.6",
