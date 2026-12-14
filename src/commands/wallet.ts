@@ -15,8 +15,7 @@
 
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
-import { NetworkKnown, setNetwork } from '../config';
-import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
+import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
 import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
 import type { WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
@@ -140,25 +139,6 @@ async function confirmReplaceWallet(): Promise<boolean> {
     return answer.trim().toLowerCase() === 'yes';
 }
 
-/**
- * A wallet file records the network it belongs to, and the name comes from the read mirror alone. Before a wallet
- * is created or restored the mirror is asked, unless it has answered already; while it does not answer no wallet
- * is created, because the file would carry a guessed network.
- * @returns True when the network is known; false after the error was printed
- */
-async function learnNetwork(command: string): Promise<boolean> {
-    if (NetworkKnown()) {
-        return true;
-    }
-    try {
-        setNetwork((await fetchStatus()).network);
-        return true;
-    } catch (error) {
-        printError(`${command} needs the read mirror: a wallet file records its network, and the mirror at ${readApiBaseUrl()} did not give it (${describeApiError(error)}). No wallet was created.`);
-        return false;
-    }
-}
-
 /** Tell where the copy of the replaced wallet file is */
 function printReplacedCopy(replaced: string | null): void {
     if (replaced) {
@@ -183,9 +163,6 @@ export const walletCreateCmd: CommandDef = {
                 printError('wallet-create shows the recovery phrase on the terminal only: its output cannot go to a file or a pipe.');
                 return;
             }
-            if (!await learnNetwork('wallet-create')) {
-                return;
-            }
             if (!await confirmReplaceWallet()) {
                 printLine('Wallet creation cancelled');
                 return;
@@ -194,7 +171,7 @@ export const walletCreateCmd: CommandDef = {
 
             const password = await promptPasswordWithRequirements();
 
-            printLine('Creating new wallet...');
+            printLine(`Creating new wallet for ${configuredNetwork()}...`);
             const wallet = await HDWallet.createNew(password);
             printReplacedCopy(await wallet.saveToFile(password));
 
@@ -228,9 +205,6 @@ export const walletRestoreCmd: CommandDef = {
         try {
             if (!hasTerminal()) {
                 printError('wallet-restore needs a terminal: the recovery phrase and the password are typed there.');
-                return;
-            }
-            if (!await learnNetwork('wallet-restore')) {
                 return;
             }
             if (!await confirmReplaceWallet()) {
@@ -276,7 +250,7 @@ export const walletRestoreCmd: CommandDef = {
 
             HDWallet.clearSession();
 
-            printLine('Restoring wallet...');
+            printLine(`Restoring wallet for ${configuredNetwork()}...`);
             const wallet = await HDWallet.createNew(password, mnemonic);
             printReplacedCopy(await wallet.saveToFile(password));
 
@@ -483,8 +457,8 @@ async function signedJson(tx: Transaction, signer: TxSignParam): Promise<string>
  *   sendtoaddress <to> <amount> [SBRIT] [--from <address>]   the Bitcoin CLI's form, as the specification writes it;
  *                                                            the sender is account 0, address 0 unless --from names another
  *   sendtoaddress <from> <to> <asset> <amount>               the node CLI's form
- * The sender must be an address of this wallet; its key pair is derived for the signature. The chain status, the balance and the sequence are read from the mirror; the node receives the
- * signed transaction only. A mirror that is a block behind gives a sequence the node refuses with the one it
+ * The sender must be an address of this wallet; its key pair is derived for the signature. The balance and the sequence are read from the mirror; the node receives the
+ * signed transaction only. The chain id and the protocol version of the transfer are those of the network the CLI registered with the SDK at start, never the mirror's. A mirror that is a block behind gives a sequence the node refuses with the one it
  * expects: the transfer is then signed again with that sequence and submitted once more.
  * With --yes there is no review and no confirmation and the answer is the transaction id alone, as the
  * Bitcoin CLI prints it; without it the review is shown and confirmed at the terminal.
@@ -544,8 +518,9 @@ export const sendToAddressCmd: CommandDef = {
                 return;
             }
 
-            // From the read mirror: the Accountable Node answers no lookups, it receives the signed transaction only
-            const chain = await fetchStatus();
+            // From the read mirror: the Accountable Node answers no lookups, it receives the signed transaction only.
+            // The status is read as the check that the mirror serves the registered chain: the SDK refuses a mirror of another one
+            await fetchStatus();
             const info = await fetchAccount(from);
             const required = new Decimal(amount).plus(SBRIT_FEE_AMOUNT).toString();
             if (new Decimal(info.balance).lt(required)) {
@@ -561,7 +536,7 @@ export const sendToAddressCmd: CommandDef = {
                 printLine(`Amount:   ${amount} ${AssetId.SBRIT}`);
                 printLine(`Fee:      ${SBRIT_FEE_AMOUNT} ${AssetId.SBRIT}`);
                 printLine(`Sequence: ${info.sequence + 1}`);
-                printLine(`Network:  ${chain.network}, chain ${chain.chainId}`);
+                printLine(`Network:  ${configuredNetwork()}, chain ${configuredChainId()}`);
                 printLine('='.repeat(60));
                 if (!hasTerminal()) {
                     printError('No terminal to confirm the transaction on. Add --yes to send without the confirmation.');
@@ -573,7 +548,7 @@ export const sendToAddressCmd: CommandDef = {
                 }
             }
 
-            const transfer: TransferParams = { chainId: chain.chainId, version: chain.version, from, to, amount, asset: AssetId.SBRIT, sequence: info.sequence + 1 };
+            const transfer: TransferParams = { from, to, amount, asset: AssetId.SBRIT, sequence: info.sequence + 1 };
             const result = await submitWithSequenceRetry(transfer.sequence, sequence => signedJson(buildTransferTx({ ...transfer, sequence }), sender));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);
@@ -884,8 +859,8 @@ function describeFaucetError(error: unknown, address: string): string {
  * faucet: test SBRIT for an address, paid by the Accountable Node of a test network from its own address, so that
  * a new participant can pay the fee of a first transaction. The address is the argument, any user address, or
  * account 0, address 0 of the wallet when left out. Nothing is signed or spent here, so there is no confirmation.
- * The network check is the SDK's: requestFaucet reads the network from the mirror and sends nothing to the node
- * outside devnet and testnet. The node decides the amount. The answer is JSON; a grant the node is still
+ * The network check is the SDK's: requestFaucet takes the network the CLI registered at start and sends nothing to
+ * the node outside devnet and testnet. The node decides the amount. The answer is JSON; a grant the node is still
  * processing is printed the same way, with a note beside it.
  */
 export const faucetCmd: CommandDef = {
@@ -1344,7 +1319,7 @@ function privateKeySender(privateKey: string): { keyPair: TxSignParam; address: 
 
 /**
  * Call a contract method from a wallet address: the call is built and signed here with the SDK and submitted to
- * the Accountable Node. The chain status, the balance, the sequence and the contract's hashes are read from the
+ * the Accountable Node. The balance, the sequence and the contract's hashes are read from the
  * mirror. --data is a JSON object or a file that holds one; a method without
  * parameters needs none. The sender is account 0, address 0 unless --from names another wallet address.
  * With --private-key the call is signed with the key of that secret string instead, a key that is in no wallet, such as the registered
@@ -1425,7 +1400,8 @@ export const contractCallSendCmd: CommandDef = {
                 senderKey = sender;
             }
 
-            const chain = await fetchStatus();
+            // The status is read as the check that the mirror serves the registered chain: the SDK refuses a mirror of another one
+            await fetchStatus();
             const info = await fetchAccount(from);
             const meta = await fetchContract(contract);
             if (!(Object.values(ContractLocation) as string[]).includes(meta.location)) {
@@ -1451,7 +1427,7 @@ export const contractCallSendCmd: CommandDef = {
                 printLine(`Amount:   ${amount} ${AssetId.SBRIT}`);
                 printLine(`Fee:      ${SBRIT_FEE_AMOUNT} ${AssetId.SBRIT}`);
                 printLine(`Sequence: ${info.sequence + 1}`);
-                printLine(`Network:  ${chain.network}, chain ${chain.chainId}`);
+                printLine(`Network:  ${configuredNetwork()}, chain ${configuredChainId()}`);
                 printLine('='.repeat(60));
                 if (!hasTerminal()) {
                     printError('No terminal to confirm the contract call on. Add --yes to send without the confirmation.');
@@ -1463,7 +1439,7 @@ export const contractCallSendCmd: CommandDef = {
                 }
             }
 
-            const call: ContractCallParams = { chainId: chain.chainId, version: chain.version, from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount, sequence: info.sequence + 1 };
+            const call: ContractCallParams = { from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount, sequence: info.sequence + 1 };
             const result = await submitWithSequenceRetry(call.sequence, sequence => signedJson(buildContractCallTx({ ...call, sequence }), senderKey));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);

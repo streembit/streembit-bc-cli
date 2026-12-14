@@ -6,8 +6,8 @@
 // SDK's client. It is the node's wallet/Wallet.ts with the node's storage replaced by the mirror's API.
 //
 // A key pair belongs to a signature scheme. A wallet has one scheme, the scheme field of its wallet file, and
-// derives every key with it: the SDK's DEFAULT_WALLET_SCHEME for a new wallet and for one restored from its phrase.
-// The CLI states no scheme of its own; how the scheme derives a secret from the seed is the SDK's rule.
+// derives every key with it: the SDK's walletSchemeOf(network), the scheme of the CLI's network, for a new wallet and
+// for one restored from its phrase. The CLI states no scheme of its own; how the scheme derives a secret from the seed is the SDK's rule.
 //
 // Accounts and addresses are made in sequence by the SDK: discoverAddresses finds the used addresses,
 // nextWalletAddress hands out the next address of the latest opened account, addWalletAccount opens the next
@@ -17,7 +17,7 @@
 
 import {
     generateMnemonic, validateMnemonic, normalizeMnemonic, seedFromMnemonic, deriveFromSeed, findWalletAccount,
-    createWalletFile, openWalletFile, changeWalletPassword, validatePassword, DEFAULT_WALLET_SCHEME,
+    createWalletFile, openWalletFile, changeWalletPassword, validatePassword, walletSchemeOf,
     trackedAccounts, knownAddressIndexes, withAddressLabel, addressLabel
 } from 'streembit-bc-sdk';
 import type { WalletData, WalletMetadata, DerivedAccount, WalletAccount, WalletAddress } from 'streembit-bc-sdk';
@@ -41,7 +41,7 @@ export class HDWallet {
 
     private readonly mnemonic: string;
     private readonly seed: Uint8Array;
-    // The signature scheme of the wallet's keys: the scheme field of the wallet file, the SDK's default for a wallet that has no file yet
+    // The signature scheme of the wallet's keys: the scheme field of the wallet file, the SDK's scheme of the CLI's network for a wallet that has no file yet
     private readonly scheme: SignatureScheme;
     private walletPath?: string;  // Store the wallet file path
     private walletMetadata?: WalletMetadata;  // Cache metadata
@@ -113,8 +113,8 @@ export class HDWallet {
             throw new Error(validation.error);
         }
 
-        // Create new wallet instance: a new wallet, and one restored from its phrase, has the SDK's default scheme
-        const wallet = new HDWallet(DEFAULT_WALLET_SCHEME, mnemonic, passphrase);
+        // Create new wallet instance: a new wallet, and one restored from its phrase, has the scheme the SDK gives for the CLI's network
+        const wallet = new HDWallet(walletSchemeOf(Network()), mnemonic, passphrase);
 
         // Store instance and password
         HDWallet.instance = wallet;

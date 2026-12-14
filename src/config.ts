@@ -1,29 +1,31 @@
 /**
- * Configuration of the wallet CLI: four values, read from the environment with defaults.
+ * Configuration of the wallet CLI: five values, read from the environment with defaults.
  *
  *   NODE_URL         the Accountable Node's public API (rest.publicPort), default http://127.0.0.1:8080;
- *                    used for one thing only, the submission of a signed transaction
+ *                    it receives signed transactions, the multisig requests and the faucet request
  *   READ_URL         required, a read mirror's public API: every read (status, balance, sequence, history,
  *                    transaction, contract) goes there; the CLI refuses to start without it, so that no read
  *                    reaches the node
+ *   NETWORK          the network the CLI runs for: mainnet, testnet or devnet; mainnet when not set. It is the
+ *                    one thing the CLI states about the chain: it is registered with the SDK once at start
+ *                    (configureNetwork), which works out the chain id, the protocol version and the signature
+ *                    scheme from it, and it is written into a new wallet file. Nothing of it is learned from
+ *                    the mirror
+ *   CHAIN_ID         optional, the chain of the network when it is not the first one: a network can have a
+ *                    second chain for developers and testers. The SDK refuses one that is not the network's
  *   WALLET_DATA_DIR  where wallet.json lives, default <home>/.streembit/wallet
- *   network          the network name written into the wallet file, learned from the mirror's status and
- *                    kept here; not known until the mirror has answered, and a wallet is not created
- *                    before that, so that no wallet file carries a guessed network
  *
  * No node config file, no identity: the wallet is a client of the API and nothing else.
  */
 
 import * as os from 'node:os';
 import * as path from 'node:path';
-
-export type NetworkName = 'devnet' | 'testnet' | 'mainnet';
+import type { NetworkName } from 'streembit-bc-types';
 
 const DEFAULT_NODE_URL = 'http://127.0.0.1:8080';
 
-// The network name the read mirror gave; null until it has answered. There is no default: a name that was not
-// learned from the mirror is never handed out, so it can never be written into a wallet file
-let network: NetworkName | null = null;
+// The network of a user who states none
+const DEFAULT_NETWORK: NetworkName = 'mainnet';
 
 export function NodeUrl(): string {
     return (process.env.NODE_URL || DEFAULT_NODE_URL).replace(/\/+$/, '');
@@ -51,23 +53,20 @@ export function WalletPath(): string {
     return path.join(DataDir(), 'wallet.json');
 }
 
-/** The network name learned from the read mirror. Throws while it is not known, so that whatever asks for it, the wallet file writer first of all, never gets a guessed one */
+/** The network the CLI runs for: NETWORK, mainnet when it is not set. A name that is not a network is refused by the SDK when the network is registered at start, and by createWalletFile */
 export function Network(): NetworkName {
-    if (network === null) {
-        throw new Error('The network is not known: the read mirror has not answered yet, and a wallet file is not written with a guessed network.');
-    }
-    return network;
+    const configured = (process.env.NETWORK || '').trim();
+    return (configured || DEFAULT_NETWORK) as NetworkName;
 }
 
-/** Set from the mirror's status; an unknown name is refused so a wallet file never carries one */
-export function setNetwork(name: string): void {
-    if (name !== 'devnet' && name !== 'testnet' && name !== 'mainnet') {
-        throw new Error(`Unknown network name from the read mirror: ${name}`);
+/** The chain of the network, CHAIN_ID, or undefined when it is not set: the SDK then takes the first chain of the network. The SDK refuses a chain id that is not one of the network's */
+export function ChainId(): number | undefined {
+    const configured = (process.env.CHAIN_ID || '').trim();
+    if (!configured) {
+        return undefined;
     }
-    network = name;
-}
-
-/** True once the network name has been learned from the read mirror */
-export function NetworkKnown(): boolean {
-    return network !== null;
+    if (!/^\d+$/.test(configured)) {
+        throw new Error(`CHAIN_ID must be a whole number, the id of a chain of the network: ${configured}`);
+    }
+    return Number(configured);
 }

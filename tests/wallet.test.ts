@@ -1,6 +1,12 @@
 /**
  * The HD wallet of the CLI: keys, file, accounts and addresses from the SDK, balances from a fake read mirror. The node address
  * points at a closed port, so a read that went to the Accountable Node would fail the test. WALLET_DATA_DIR points at a temporary directory for the whole file.
+ * The network is devnet: NETWORK is set as a user sets it, and registered with the SDK as the CLI does at its start.
+ *
+ * The rule of these tests: if a test failed, the fix would be in the CLI's code. The encryption of the wallet file, the
+ * derivation, the signatures and the rules of accounts and addresses are the SDK's and are tested there. The tests work on
+ * a wallet file that is written once with light key derivation settings and opened through the CLI's own path. A wallet
+ * file as the CLI writes it is made once in the whole suite, by wallet-restore in the tests of the commands.
  */
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,20 +18,24 @@ import * as path from 'node:path';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'streembit-cli-wallet-'));
 process.env.WALLET_DATA_DIR = tempDir;
+process.env.NETWORK = 'devnet';
+delete process.env.CHAIN_ID;
 
 import { configureApi, configureReadApi, WalletRuleError } from 'streembit-bc-sdk/api';
-import { createUserAddress, deriveFromSeed, seedFromMnemonic, DEFAULT_WALLET_SCHEME, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
+import { configureNetwork, createWalletFile, deriveFromSeed, seedFromMnemonic, walletSchemeOf } from 'streembit-bc-sdk';
+import { CHAIN_ID } from 'streembit-bc-types';
 import { spawn } from 'node:child_process';
 import { HDWallet } from '../src/wallet';
 import { withFileLock, writeJsonToFile, readJsonFromFile } from '../src/files';
-import { WalletPath, Network, setNetwork } from '../src/config';
+import { WalletPath, Network, ChainId } from '../src/config';
 
-/** The BIP-39 test phrase of 24 words; the SDK refuses one of 12 */
+/** The BIP-39 test phrase of 24 words */
 const MNEMONIC = `${'abandon '.repeat(23)}art`;
-const MNEMONIC_12_WORDS = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
 const PASSWORD = 'Wallet-File#2026';
+/** The scheme of a new wallet of the network of these tests, as the SDK gives it */
+const WALLET_SCHEME = walletSchemeOf('devnet');
 /** The address of an account and address index of the test phrase, derived by the SDK with the scheme of a new wallet */
-const addressOf = (accountIndex: number, addressIndex: number): string => deriveFromSeed(seedFromMnemonic(MNEMONIC), DEFAULT_WALLET_SCHEME, accountIndex, addressIndex).address;
+const addressOf = (accountIndex: number, addressIndex: number): string => deriveFromSeed(seedFromMnemonic(MNEMONIC), WALLET_SCHEME, accountIndex, addressIndex).address;
 const ADDRESS0 = addressOf(0, 0);
 const ADDRESS1 = addressOf(0, 1);
 
@@ -78,7 +88,10 @@ describe('HDWallet (CLI)', () => {
         if (!address || typeof address === 'string') throw new Error('server has no port');
         configureReadApi(`http://127.0.0.1:${address.port}`);
         configureApi('http://127.0.0.1:1');
-        setNetwork('devnet');
+        configureNetwork('devnet');
+        // The wallet file of the tests: written once with light key derivation settings, which the file carries, and opened as the CLI opens any wallet file
+        await writeJsonToFile(WalletPath(), await createWalletFile(MNEMONIC, PASSWORD, { network: 'devnet', scheme: WALLET_SCHEME, metadata: {}, kdfParams: { N: 16, r: 1, p: 1, dkLen: 32 } }));
+        await HDWallet.initialize(PASSWORD);
     });
 
     after(async () => {
@@ -86,35 +99,9 @@ describe('HDWallet (CLI)', () => {
         fs.rmSync(tempDir, { recursive: true, force: true });
     });
 
-    it('derives the same addresses as the SDK with the scheme of a new wallet and refuses an invalid phrase', async () => {
-        const wallet = await HDWallet.createNew(PASSWORD, MNEMONIC);
-        const account = wallet.getAccount(0, 0);
-        assert.equal(DEFAULT_WALLET_SCHEME, 'ed25519');
-        assert.equal(account.address, ADDRESS0);
-        assert.equal(account.address, createUserAddress(account));
-        assert.equal(account.scheme, DEFAULT_WALLET_SCHEME);
-        assert.equal(account.address.length, 52);
-        assert.equal('path' in account, false);
-        await assert.rejects(HDWallet.createNew(PASSWORD, 'invalid mnemonic phrase'), /Invalid mnemonic phrase/);
-        await assert.rejects(HDWallet.createNew(PASSWORD, MNEMONIC_12_WORDS), /Invalid mnemonic phrase/);
-        HDWallet.clearSession();
-    });
-
-    it('creates, saves, reloads and tracks addresses in the data directory, with the scheme in the file', async () => {
-        assert.equal(await HDWallet.exists(), false);
-        const created = await HDWallet.createNew(PASSWORD, MNEMONIC);
-        await created.saveToFile(PASSWORD);
-        assert.equal(await HDWallet.exists(), true);
-        assert.ok(fs.existsSync(WalletPath()));
-        assert.equal(walletFile().scheme, DEFAULT_WALLET_SCHEME);
-
-        HDWallet.clearSession();
-        assert.equal(HDWallet.isAuthenticated(), false);
-        const loaded = await HDWallet.initialize(PASSWORD);
-        assert.equal(loaded.getMnemonic(), MNEMONIC);
+    it('hands out the next address with its label, lists what the file tracks, finds the key of an address and keeps a label as a note', async () => {
+        const loaded = HDWallet.getInstance();
         assert.equal(HDWallet.isAuthenticated(), true);
-        assert.equal(loaded.getAccount(0, 0).scheme, DEFAULT_WALLET_SCHEME);
-
         // index 0 is the wallet's own address, tracked from the start: the first next address is index 1 of account 0, the only account
         const first = await loaded.getNextAddress('savings');
         assert.deepEqual(first, { address: ADDRESS1, index: 1, accountIndex: 0, label: 'savings' });
@@ -125,7 +112,7 @@ describe('HDWallet (CLI)', () => {
 
         // The key pair of an address is found by the address; an address of an account that is not opened is not in the wallet
         const found = await loaded.getAccountByAddress(ADDRESS1);
-        assert.deepEqual([found?.accountIndex, found?.addressIndex, found?.scheme, found?.address], [0, 1, DEFAULT_WALLET_SCHEME, ADDRESS1]);
+        assert.deepEqual([found?.accountIndex, found?.addressIndex, found?.scheme, found?.address], [0, 1, WALLET_SCHEME, ADDRESS1]);
         assert.equal(await loaded.getAccountByAddress(addressOf(5, 0)), null);
 
         // A label is a note on an address: it changes no tracked address
@@ -133,12 +120,6 @@ describe('HDWallet (CLI)', () => {
         assert.deepEqual(walletFile().metadata.lastUsedAddress, { 0: 2 });
         await loaded.setAddressLabel(ADDRESS0);
         assert.deepEqual((await loaded.listKnownAddresses()).map(k => k.label), [undefined, 'savings', undefined]);
-    });
-
-    it('refuses a wrong password on reload', async () => {
-        HDWallet.clearSession();
-        await assert.rejects(HDWallet.initialize('Wrong-Password#2026'), /Decryption failed/);
-        await HDWallet.initialize(PASSWORD);
     });
 
     it('aggregates the tracked addresses and discovers the used ones with their account', async () => {
@@ -157,37 +138,35 @@ describe('HDWallet (CLI)', () => {
         assert.equal(fs.readFileSync(WalletPath(), 'utf-8'), before);
     });
 
-    it('opens the next account only after the latest one was paid, makes new addresses in it, and stops at the gap limit', async () => {
+    it('stores what the SDK hands out and finds: a new account, a new address in the latest account, a discovered address; a refusal changes nothing', async () => {
         const wallet = HDWallet.getInstance();
-        const refusedWith = (reason: string, accountIndex: number) => (error: unknown): boolean => error instanceof WalletRuleError && error.reason === reason && error.accountIndex === accountIndex;
 
-        // Account 0 has a used address: account 1 is opened, and its first address is tracked
+        // Account 0 has a used address: account 1 is opened, and its first address is tracked in the file
         const opened = await wallet.addAccount();
         assert.deepEqual([opened.accountIndex, opened.addressIndex, opened.address], [1, 0, addressOf(1, 0)]);
         assert.deepEqual(walletFile().metadata.lastUsedAddress, { 0: 2, 1: 0 });
 
-        // Account 1 has no used address: no further account, and the file is not changed
+        // A refusal by a rule of the SDK reaches the caller as it came, and the file is not changed
         const before = fs.readFileSync(WalletPath(), 'utf-8');
-        await assert.rejects(wallet.addAccount(), refusedWith('account-not-used', 1));
+        await assert.rejects(wallet.addAccount(), (error: unknown) => error instanceof WalletRuleError && error.reason === 'account-not-used' && error.accountIndex === 1);
         assert.equal(fs.readFileSync(WalletPath(), 'utf-8'), before);
 
-        // New addresses are made in the latest account, account 1, up to the gap limit of addresses that wait for a payment
-        for (let index = 1; index < ADDRESS_GAP_LIMIT; index++) {
-            assert.deepEqual(await wallet.getNextAddress(), { address: addressOf(1, index), index, accountIndex: 1 });
-        }
-        const full = fs.readFileSync(WalletPath(), 'utf-8');
-        await assert.rejects(wallet.getNextAddress('one too many'), refusedWith('address-gap', 1));
-        assert.equal(fs.readFileSync(WalletPath(), 'utf-8'), full);
-        assert.deepEqual(walletFile().metadata.lastUsedAddress, { 0: 2, 1: ADDRESS_GAP_LIMIT - 1 });
+        // A new address is made in the latest account, with its label, in one write
+        assert.deepEqual(await wallet.getNextAddress('shop'), { address: addressOf(1, 1), index: 1, accountIndex: 1, label: 'shop' });
+        assert.deepEqual(walletFile().metadata.lastUsedAddress, { 0: 2, 1: 1 });
+        assert.equal(walletFile().metadata.addressLabels?.[addressOf(1, 1)], 'shop');
 
-        // After a payment to the last of them the next address is made, and the next account can be opened
-        mirrorAccounts.set(addressOf(1, ADDRESS_GAP_LIMIT - 1), { balance: '1.5', sequence: 0 });
-        assert.deepEqual(await wallet.getNextAddress('after payment'), { address: addressOf(1, ADDRESS_GAP_LIMIT), index: ADDRESS_GAP_LIMIT, accountIndex: 1, label: 'after payment' });
+        // A payment to an address the file does not track yet: the discovery finds it, and it is tracked from then on with the labels kept
+        mirrorAccounts.set(addressOf(0, 5), { balance: '1.5', sequence: 0 });
+        const used = await wallet.discover();
+        assert.deepEqual(used.map(u => [u.accountIndex, u.addressIndex, u.balance]), [[0, 0, '12.5'], [0, 1, '0'], [0, 5, '1.5']]);
+        assert.deepEqual(walletFile().metadata.lastUsedAddress, { 0: 5, 1: 1 });
+        assert.equal(walletFile().metadata.addressLabels?.[addressOf(1, 1)], 'shop');
         assert.equal((await wallet.aggregateBalances()).totals.get('SBRIT'), '14');
-        assert.notEqual(await wallet.getAccountByAddress(addressOf(1, ADDRESS_GAP_LIMIT)), null);
+        assert.equal((await wallet.getAccountByAddress(addressOf(0, 5)))?.addressIndex, 5);
     });
 
-    it('reports the file, backs it up without overwriting and installs a backup only with its password', async () => {
+    it('reports the file, backs it up without overwriting, and installs a backup in place of the wallet file with a copy of the replaced one kept', async () => {
         const info = await HDWallet.fileInfo();
         assert.equal(info.path, WalletPath());
         assert.equal(info.version, 1);
@@ -198,12 +177,23 @@ describe('HDWallet (CLI)', () => {
         assert.deepEqual(JSON.parse(fs.readFileSync(backup, 'utf-8')), JSON.parse(fs.readFileSync(WalletPath(), 'utf-8')));
         await assert.rejects(HDWallet.backupTo(backup), /already exists/);
 
-        await assert.rejects(HDWallet.installBackup(backup, 'Wrong-Password#2026'));
-        assert.equal(HDWallet.isAuthenticated(), true);
-        await HDWallet.installBackup(backup, PASSWORD);
-        assert.equal(HDWallet.isAuthenticated(), false);
+        // The wallet file changes after the backup; installing the backup puts it back and keeps the replaced file beside it
+        await HDWallet.getInstance().setAddressLabel(ADDRESS0, 'after the backup');
+        const replacedContent = fs.readFileSync(WalletPath(), 'utf-8');
+        const copy = await HDWallet.installBackup(backup, PASSWORD);
+        assert.ok(copy !== null && fs.existsSync(copy), String(copy));
+        assert.equal(fs.readFileSync(copy as string, 'utf-8'), replacedContent);
+        assert.equal(fs.readFileSync(WalletPath(), 'utf-8'), fs.readFileSync(backup, 'utf-8'));
+        HDWallet.clearSession();
         const wallet = await HDWallet.initialize(PASSWORD);
-        assert.equal(wallet.getAccount(0, 0).address, ADDRESS0);
+        assert.equal((await wallet.listKnownAddresses()).find(entry => entry.address === ADDRESS0)?.label, undefined);
+    });
+
+    it('a password change with a wrong current password is reported as such and leaves the wallet file as it was', async () => {
+        const before = fs.readFileSync(WalletPath(), 'utf-8');
+        await assert.rejects(HDWallet.changePassword('Wrong-Password#2026', 'Second-Password#2026'), /^Error: Invalid current password$/);
+        assert.equal(fs.readFileSync(WalletPath(), 'utf-8'), before);
+        assert.equal(fs.existsSync(`${WalletPath()}.lock`), false);
     });
 
     it('replaces a file in one step: a reader never finds it half-written, and no temporary file is left', async () => {
@@ -307,102 +297,62 @@ describe('HDWallet (CLI)', () => {
         assert.equal(fs.existsSync(lockPath), false);
     });
 
-    it('gives processes that ask for a new address at the same time different addresses of the latest account', async () => {
+    it('gives two requests for a new address that are made at the same time different addresses, each recorded with its label', async () => {
         const wallet = HDWallet.getInstance();
+        const [one, two] = await Promise.all([wallet.getNextAddress('deposit-0'), wallet.getNextAddress('deposit-1')]);
+        assert.notEqual(one.address, two.address);
+        assert.deepEqual([one.index, two.index].sort((a, b) => a - b), [2, 3]);
         const known = await wallet.listKnownAddresses();
-        const latest = Math.max(...known.map(entry => entry.accountIndex));
-        const first = Math.max(...known.filter(entry => entry.accountIndex === latest).map(entry => entry.addressIndex)) + 1;
-        assert.equal(latest, 1);
+        assert.deepEqual([one, two].map(given => known.find(entry => entry.address === given.address)?.label), ['deposit-0', 'deposit-1']);
+        assert.equal(fs.existsSync(`${WalletPath()}.lock`), false);
+    });
+
+    it('reads the network and the chain from NETWORK and CHAIN_ID: mainnet and the first chain when they are not set', () => {
+        try {
+            // A user who states nothing is on mainnet, on the first chain of the network
+            delete process.env.NETWORK;
+            assert.equal(Network(), 'mainnet');
+            assert.equal(ChainId(), undefined);
+            process.env.CHAIN_ID = String(CHAIN_ID.DEVNET_2);
+            assert.equal(ChainId(), CHAIN_ID.DEVNET_2);
+            process.env.CHAIN_ID = 'four';
+            assert.throws(() => ChainId(), /CHAIN_ID must be a whole number/);
+            delete process.env.CHAIN_ID;
+
+            process.env.NETWORK = ' testnet ';
+            assert.equal(Network(), 'testnet');
+        } finally {
+            delete process.env.CHAIN_ID;
+            process.env.NETWORK = 'devnet';
+        }
+        assert.equal(Network(), 'devnet');
+    });
+
+    it('does not start with a NETWORK that is not a network or a CHAIN_ID that is not one of the network: the command ends with an error and exit code 1', async () => {
         const mirror = server.address();
         if (!mirror || typeof mirror === 'string') throw new Error('server has no port');
-
-        const PROCESSES = 6;
-        const runs = await Promise.all(Array.from({ length: PROCESSES }, (_unused, n) => new Promise<{ code: number | null; out: string; err: string }>(resolve => {
-            const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts', 'getnewaddress', `deposit-${n}`], { cwd: path.resolve(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, WALLET_DATA_DIR: tempDir, WALLET_PASSWORD: PASSWORD, READ_URL: `http://127.0.0.1:${mirror.port}`, FORCE_COLOR: '0' } });
+        const start = (env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> => new Promise(resolve => {
+            const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts', 'validateaddress', ADDRESS0], { cwd: path.resolve(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, READ_URL: `http://127.0.0.1:${mirror.port}`, FORCE_COLOR: '0', ...env } });
             let out = '';
             let err = '';
             child.stdout.on('data', chunk => { out += chunk; });
             child.stderr.on('data', chunk => { err += chunk; });
             child.on('close', code => resolve({ code, out: out.trim(), err: err.trim() }));
-        })));
-
-        for (const run of runs) {
-            assert.equal(run.code, 0, run.err);
-        }
-        const expected = Array.from({ length: PROCESSES }, (_unused, n) => addressOf(latest, first + n));
-        assert.deepEqual(runs.map(run => run.out).sort(), [...expected].sort());
-
-        // Every address is recorded with the label of the process that got it, and no lock is left
-        const after = await wallet.listKnownAddresses();
-        const labels = runs.map(run => after.find(entry => entry.address === run.out)?.label).sort();
-        assert.deepEqual(labels, Array.from({ length: PROCESSES }, (_unused, n) => `deposit-${n}`));
-        assert.equal(fs.existsSync(`${WalletPath()}.lock`), false);
-    });
-
-    it('writes the network it learned from the mirror into a wallet file it saves', async () => {
-        setNetwork('testnet');
-        assert.equal(Network(), 'testnet');
-        assert.throws(() => setNetwork('moonnet'), /Unknown network/);
-        const other = path.join(tempDir, 'other', 'wallet.json');
-        try {
-            await HDWallet.getInstance().saveToFile(PASSWORD, other);
-            const saved = JSON.parse(fs.readFileSync(other, 'utf-8'));
-            assert.equal(saved.network, 'testnet');
-            assert.equal(saved.kdf, 'scrypt');
-            assert.equal(saved.scheme, DEFAULT_WALLET_SCHEME);
-        } finally {
-            setNetwork('devnet');
-            // The session goes back to the wallet file of the data directory
-            HDWallet.clearSession();
-            await HDWallet.initialize(PASSWORD);
-        }
-        assert.equal(walletFile().network, 'devnet');
-    });
-
-    it('changes the password and exports the phrase only with the right one', async () => {
-        // The wallet logs the refused passwords and every phrase export to standard error: the lines are collected here and checked, not printed among the test results
-        const logged: string[] = [];
-        const originalError = console.error;
-        console.error = (message?: unknown) => { logged.push(String(message)); };
-        try {
-            await HDWallet.changePassword(PASSWORD, 'Second-Password#2026');
-            await assert.rejects(HDWallet.changePassword(PASSWORD, 'Third-Password#2026'), /Invalid current password/);
-            HDWallet.clearSession();
-            const wallet = await HDWallet.initialize('Second-Password#2026');
-            assert.deepEqual(await wallet.exportMnemonic('Second-Password#2026'), MNEMONIC.split(' '));
-            await assert.rejects(wallet.exportMnemonic(PASSWORD), /Invalid password/);
-        } finally {
-            console.error = originalError;
-        }
-        assert.deepEqual(logged.map(entry => entry.split(' {')[0]), [
-            '[error] Failed to decrypt wallet with current password',
-            '[warn] Exporting mnemonic phrase - handle with extreme care',
-            '[warn] Exporting mnemonic phrase - handle with extreme care',
-            '[error] Failed to export mnemonic'
+        });
+        const [unknownNetwork, foreignChain, notNumber, secondChain] = await Promise.all([
+            start({ NETWORK: 'moonnet' }),
+            start({ NETWORK: 'devnet', CHAIN_ID: String(CHAIN_ID.MAINNET) }),
+            start({ NETWORK: 'devnet', CHAIN_ID: 'four' }),
+            start({ NETWORK: 'devnet', CHAIN_ID: String(CHAIN_ID.DEVNET_2) })
         ]);
-    });
-
-    it('a wallet restored from its phrase alone finds every account and every used address again', async () => {
-        // The wallet file is gone with its tracked addresses and labels: the phrase is all there is
-        fs.rmSync(WalletPath());
-        HDWallet.clearSession();
-        const restored = await HDWallet.createNew(PASSWORD, MNEMONIC);
-        await restored.saveToFile(PASSWORD);
-        assert.deepEqual((await restored.listKnownAddresses()).map(k => [k.accountIndex, k.addressIndex]), [[0, 0]]);
-
-        const used = await restored.discover();
-        assert.deepEqual(used.map(u => [u.accountIndex, u.addressIndex, u.balance, u.sequence]), [[0, 0, '12.5', 3], [0, 1, '0', 2], [1, ADDRESS_GAP_LIMIT - 1, '1.5', 0]]);
-        assert.deepEqual(walletFile().metadata.lastUsedAddress, { 0: 1, 1: ADDRESS_GAP_LIMIT - 1 });
-        assert.equal((await restored.aggregateBalances()).totals.get('SBRIT'), '14');
-        assert.equal((await restored.getAccountByAddress(addressOf(1, ADDRESS_GAP_LIMIT - 1)))?.accountIndex, 1);
-    });
-
-    it('refuses a wallet file that names no signature scheme', async () => {
-        const data = JSON.parse(fs.readFileSync(WalletPath(), 'utf-8'));
-        delete data.scheme;
-        fs.writeFileSync(WalletPath(), JSON.stringify(data));
-        HDWallet.clearSession();
-        await assert.rejects(HDWallet.initialize(PASSWORD), /signature scheme/);
-        assert.equal(HDWallet.isAuthenticated(), false);
+        assert.deepEqual([unknownNetwork.code, unknownNetwork.out], [1, '']);
+        assert.match(unknownNetwork.err, /Fatal error: Unknown network "moonnet"/);
+        assert.deepEqual([foreignChain.code, foreignChain.out], [1, '']);
+        assert.match(foreignChain.err, new RegExp(`Fatal error: Unknown chain id "${CHAIN_ID.MAINNET}" of devnet`));
+        assert.deepEqual([notNumber.code, notNumber.out], [1, '']);
+        assert.match(notNumber.err, /Fatal error: CHAIN_ID must be a whole number/);
+        // The second chain of the network is one of its chains: the command runs
+        assert.equal(secondChain.code, 0, secondChain.err);
+        assert.deepEqual(JSON.parse(secondChain.out), { isvalid: true, address: ADDRESS0, iscontract: false });
     });
 });

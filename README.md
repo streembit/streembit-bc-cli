@@ -54,18 +54,29 @@ well, run `npm link` once in the directory; `npm unlink -g streembit-bc-cli` rem
 |-------------------|-------------------------------|-----------------------------------------------------------------|
 | `READ_URL`        | none, required                | A read mirror's public API: every read goes there                |
 | `NODE_URL`        | `http://127.0.0.1:8080`       | The Accountable Node's public API: transaction submission, multisig requests and the faucet request |
+| `NETWORK`         | `mainnet`                     | The network the CLI runs for: `mainnet`, `testnet` or `devnet`   |
+| `CHAIN_ID`        | the first chain of the network | The chain of the network, for a developer or tester on its second chain |
 | `WALLET_PASSWORD` | unset                         | The wallet password, for running without a prompt                |
 | `WALLET_DATA_DIR` | `<home>/.streembit/wallet`    | Where `wallet.json` is kept                                      |
 | `STREEMBIT_DEBUG` | unset                         | `1` prints the wallet's debug log to stderr                      |
 
 The CLI does not start without `READ_URL`: every command, `help` and `validateaddress` included, ends with
-an error and exit code 1 until it is set. The network name written into a new wallet file is learned from
-the mirror. When the mirror does not answer, the shell still starts, so a wallet can be opened and its
-addresses shown offline; the chain commands then report the connection error. `wallet-create` and
-`wallet-restore` need the mirror to answer: the wallet file records its network, and it is never a guessed one.
+an error and exit code 1 until it is set. When the mirror does not answer, the shell still starts, so a wallet
+can be created, opened and its addresses shown offline; the chain commands then report the connection error.
+
+The network is the one thing the CLI states about the chain. `NETWORK` names it, and a user who sets nothing is
+on `mainnet`. The chain id, the protocol version and the signature scheme follow from the network by the tables
+of `streembit-bc-types`; none of them is a setting, and none is learned from the mirror. A network can have a
+second chain for developers and testers: the chain ids are 1 for `mainnet`, 2 and 3 for `testnet`, 4 and 5 for
+`devnet`, and `CHAIN_ID` names the chain when it is not the first of its network. The CLI does not start with a
+`NETWORK` that is not one of the three or a `CHAIN_ID` that is not one of the network's: every command ends with
+an error and exit code 1. A transaction is built for the stated network and chain, a new wallet file records the
+network, and a mirror that serves another chain is refused when its status is read.
 
 ```bash
-READ_URL=https://mirror.example.org NODE_URL=https://node.example.org streembit-cli
+READ_URL=https://mirror.example.org NODE_URL=https://node.example.org streembit-cli                  # mainnet
+NETWORK=devnet READ_URL=http://127.0.0.1:8090 NODE_URL=http://127.0.0.1:8080 streembit-cli          # devnet, chain 4
+NETWORK=devnet CHAIN_ID=5 READ_URL=http://127.0.0.1:8090 NODE_URL=http://127.0.0.1:8080 streembit-cli
 ```
 
 ## One-shot and scripted use
@@ -212,10 +223,12 @@ and a special character. The password is never stored; the 24 words are the wall
 the file on this machine.
 
 Keys are written as key strings. A key belongs to a signature scheme. A wallet has one scheme, recorded in its
-wallet file in the field `scheme`, and derives every key with it: `ed25519`, the SDK's default, for a wallet
-created or restored here. The CLI states no scheme of its own, so the same phrase gives the same addresses in
-every client built on the SDK. A key that is in no wallet, given with `--private-key` or `--key-env`, has the
-scheme its secret string carries. Where a key is typed or printed it is one string that carries its scheme and a
+wallet file in the field `scheme`, and derives every key with it: the scheme the SDK gives for the network of
+the CLI, `ed25519+ml-dsa-65` on every network today, for a wallet created or restored here. The CLI states no
+scheme of its own, so the same phrase gives the same addresses in every client built on the SDK. A key that is
+in no wallet, given with `--private-key` or `--key-env`, has the scheme its secret string carries. A
+transaction is signed only with a scheme the protocol version of the network accepts: the SDK refuses any other,
+a wallet file of another scheme included. Where a key is typed or printed it is one string that carries its scheme and a
 checksum: a public key string begins with `P`, the secret string of a private key begins with `S`, and a string
 that is cut off or changed is refused. An address has 52 characters and begins with `SB`, a contract's with `CB`.
 A wallet file or a key of an earlier version, a wallet file without a scheme, a phrase of 12 words or a key in
@@ -281,13 +294,13 @@ The answer is JSON on stdout, the same in the shell and as a single command:
   prints a note on stderr and does not wait. `gettransaction <txid>` shows the transfer once it is in a block.
 - The amount is the node's decision; there is no amount option. The request is not signed, and nothing is
   confirmed at a prompt, because nothing of the wallet is spent.
-- The network is read from the mirror first. On any other network than `devnet` and `testnet` nothing is sent
-  to the node. The faucet request is the only thing this command sends to `NODE_URL`.
+- The network is the one stated with `NETWORK`. On any other network than `devnet` and `testnet` nothing is
+  sent to the node. The faucet request is the only request of this command: it goes to `NODE_URL`.
 - A refusal is an error on stderr with exit code 1, and nothing was paid:
 
 | Refusal | Meaning |
 |---|---|
-| `The faucet is not available on <network> ...` | the mirror or the node is on a network without a faucet |
+| `The faucet is not available on <network> ...` | `NETWORK`, or the node, is a network without a faucet |
 | `The faucet is served by the Accountable Node only ...` | `NODE_URL` is a validator, not the Accountable Node |
 | `Address ... already holds 0.5 SBRIT or more ...` | the faucet pays only an address that holds less than the grant |
 | `The faucet is empty ...` | the node's own address cannot pay now; try again later |
@@ -367,7 +380,7 @@ MIT. See [LICENSE](LICENSE).
 
 ```
 src/index.ts             entry point: configuration, command registration, one-shot mode, the shell
-src/config.ts            READ_URL, NODE_URL, WALLET_DATA_DIR, the network name learned from the mirror
+src/config.ts            READ_URL, NODE_URL, NETWORK, CHAIN_ID, WALLET_DATA_DIR
 src/wallet.ts            the HD wallet: keys and file from the SDK, balances from the read mirror
 src/files.ts             wallet file read and write
 src/log.ts               the logger (silent unless STREEMBIT_DEBUG=1)

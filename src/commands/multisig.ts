@@ -4,7 +4,7 @@
  * A contract call that needs several signatures is parked at the Accountable Node, which collects the signatures
  * and submits the transaction when the threshold is reached. The requests waiting for signatures are kept by the
  * node alone, not on the chain, so these commands read and write them at the node (NODE_URL) through the SDK's
- * client; the chain status, the sequence and the contract metadata of a new request are read from the mirror, as
+ * client; the sequence and the contract metadata of a new request are read from the mirror, as
  * for every transaction.
  *
  *   multisig-request    build an unsigned contract call, sign it as its sender and park it
@@ -21,7 +21,7 @@
  */
 
 import { CommandDef, shellRunning } from '../cli/shell';
-import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes } from 'streembit-bc-sdk';
+import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes, configuredNetwork, configuredChainId } from 'streembit-bc-sdk';
 import { fetchStatus, fetchAccount, fetchContract, createMultisigRequest, fetchMultisigRequests, fetchMultisigRequest, sendMultisigSignature, submitMultisigRequest } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation } from 'streembit-bc-types';
 import type { PendingMultisigTx, PendingMultisigStatus, MultisigSubmission, SignerPublicKey, TxSignParam } from 'streembit-bc-types';
@@ -171,7 +171,8 @@ export const multisigRequestCmd: CommandDef = {
             if (!signer) return;
             const from = createUserAddress(signer);
 
-            const chain = await fetchStatus();
+            // The status is read as the check that the mirror serves the registered chain: the SDK refuses a mirror of another one. Nothing of the call is built from it
+            await fetchStatus();
             const info = await fetchAccount(from);
             const meta = await fetchContract(contract);
             if (!(Object.values(ContractLocation) as string[]).includes(meta.location)) {
@@ -193,7 +194,7 @@ export const multisigRequestCmd: CommandDef = {
                 printLine(`Data:       ${JSON.stringify(data)}`);
                 printLine(`Fee:        ${SBRIT_FEE_AMOUNT} ${AssetId.SBRIT}`);
                 printLine(`Sequence:   ${info.sequence + 1}`);
-                printLine(`Network:    ${chain.network}, chain ${chain.chainId}`);
+                printLine(`Network:    ${configuredNetwork()}, chain ${configuredChainId()}`);
                 printLine('='.repeat(60));
                 if (!hasTerminal()) {
                     printError('No terminal to confirm the request on. Add --yes to send without the confirmation.');
@@ -205,7 +206,7 @@ export const multisigRequestCmd: CommandDef = {
                 }
             }
 
-            const unsignedTx = buildContractCallTx({ chainId: chain.chainId, version: chain.version, from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount: '0', sequence: info.sequence + 1 });
+            const unsignedTx = buildContractCallTx({ from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount: '0', sequence: info.sequence + 1 });
             const [signature] = await getTxSignatures(unsignedTx, [signer]);
             const answer = await createMultisigRequest(unsignedTx, signature);
 
