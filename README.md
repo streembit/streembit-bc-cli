@@ -113,7 +113,7 @@ means the same thing in both.
 | `sendtoaddress <to> <amount> [SBRIT] [--from <address>] [--yes]` | send from account 0, address 0, or from `--from` |
 | `sendtoaddress <from> <to> SBRIT <amount> [--yes]` | the node CLI's form of the same |
 | `listtransactions [label] [count] [skip]` | the wallet's history as a JSON array, oldest first: the newest `count` entries (default 10) after skipping the newest `skip`; `label` keeps the entries of the addresses with that label, `*` means all |
-| `gettransaction <txid>` | `txid`, `amount`, `asset`, `blockheight`, `time`, `type`, `from`, `to`; a transaction the mirror has is final |
+| `gettransaction <txid>` | `txid`, `amount`, `fee` (negative, absent when none was paid), `asset`, `blockheight`, `time`, `type`, `from`, `to`; a transaction the mirror has is final |
 | `walletpassphrasechange` | change the wallet file's password, at the prompts |
 | `backupwallet <file>` | copy the wallet file; never overwrites |
 

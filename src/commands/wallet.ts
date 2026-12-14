@@ -18,8 +18,8 @@ import { HDWallet } from '../wallet';
 import { NetworkKnown, setNetwork } from '../config';
 import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchTransactions, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
-import type { TransactionRecord, WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
+import type { WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
 import type { Transaction, TxSignParam } from 'streembit-bc-types';
 import { existsSync, statSync, readFileSync } from 'node:fs';
@@ -595,14 +595,6 @@ export const sendToAddressCmd: CommandDef = {
     }
 };
 
-export function formatTransactionRow(tx: TransactionRecord, own: string): string {
-    const sent = tx.from === own;
-    const direction = tx.method ? `call ${tx.method}` : sent ? 'sent' : 'received';
-    const counterparty = sent ? tx.to : tx.from;
-    const time = tx.timestamp ? new Date(tx.timestamp).toISOString().replace('T', ' ').slice(0, 19) : '';
-    return `${time.padEnd(19)}  ${direction.padEnd(14)} ${counterparty.padEnd(52)} ${tx.amount.padStart(14)}  ${tx.txid}`;
-}
-
 /** One entry of listtransactions, with the Bitcoin CLI's field names: one thing a transaction did to one address of the wallet */
 interface WalletTransactionEntry {
     address: string;
@@ -717,9 +709,11 @@ export const listTransactionsCmd: CommandDef = {
 };
 
 /**
- * The rows of one transaction in the table of the whole wallet: one row per balance change of a wallet address,
+ * The rows of one transaction in the table of wallet-transactions: one row per balance change of a wallet address,
  * with the account of that address. The category, the amount without the fee and the fee are those of
- * listtransactions (walletTransactionEntries), which answers one entry per balance change in the same order.
+ * listtransactions (walletTransactionEntries), which answers one entry per balance change in the same order. The
+ * fee stands in its own column on the row of the address that paid it, so that the amounts and the fees of the
+ * rows of an address add up to its balance.
  * @param record One transaction of the mirror's answer, with its balance changes
  * @param accounts The account index of each wallet address, by address
  */
@@ -728,7 +722,7 @@ function walletTransactionRows(record: WalletTransactionRecord, accounts: Map<st
     return walletTransactionEntries(record, new Map()).map((entry, index) => {
         const own = record.balanceChanges[index].address;
         const what = record.method ? `call ${record.method}` : entry.category;
-        return `${time.padEnd(19)}  ${String(accounts.get(own) ?? '-').padStart(4)}  ${what.padEnd(14)} ${own.padEnd(52)} ${entry.amount.padStart(16)}  ${record.txid}`;
+        return `${time.padEnd(19)}  ${String(accounts.get(own) ?? '-').padStart(4)}  ${what.padEnd(14)} ${own.padEnd(52)} ${entry.amount.padStart(16)}  ${(entry.fee ?? '').padStart(11)}  ${record.txid}`;
     });
 }
 
@@ -736,9 +730,10 @@ const WALLET_TRANSACTIONS_USAGE = 'wallet-transactions [address] [--count <n>]';
 
 /**
  * wallet-transactions: the most recent transactions as a table, newest first. Without an argument those of the
- * whole wallet, every handed-out address of every opened account, one row per balance change of a wallet address
- * with its account; with an address of the wallet, those of that address. An address is given as the address
- * itself, copied from wallet-addresses.
+ * whole wallet, every handed-out address of every opened account; with an address of the wallet, those of that
+ * address. Both are read with the wallet history of the mirror, which carries the fee and what a transaction did to
+ * each address, and both are the same table: one row per balance change of a wallet address, with its account, the
+ * amount and the fee the address paid. An address is given as the address itself, copied from wallet-addresses.
  */
 export const walletTransactionsCmd: CommandDef = {
     name: 'wallet-transactions',
@@ -764,57 +759,41 @@ export const walletTransactionsCmd: CommandDef = {
             const wallet = await openWallet();
             if (!wallet) return;
 
-            if (positional.length === 1) {
-                const address = positional[0];
-                if (!await wallet.getAccountByAddress(address)) {
-                    printError(`Address ${address} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
-                    return;
-                }
-                const transactions = await fetchTransactions(address, count);
-                if (transactions.length === 0) {
-                    printLine(`No transactions for ${address}`);
-                    return;
-                }
-
-                printLine(`\nTransactions of ${address}, newest first:`);
-                printLine('='.repeat(156));
-                printLine(`${'Time (UTC)'.padEnd(19)}  ${'Direction'.padEnd(14)} ${'Counterparty'.padEnd(52)} ${'Amount'.padStart(14)}  Transaction ID`);
-                printLine('-'.repeat(156));
-                for (const tx of transactions) {
-                    printLine(formatTransactionRow(tx, address));
-                }
-                printLine('='.repeat(156));
+            const one = positional.length === 1 ? positional[0] : null;
+            if (one && !await wallet.getAccountByAddress(one)) {
+                printError(`Address ${one} is not in this wallet. Use wallet-addresses to list the wallet addresses.`);
                 return;
             }
 
-            // The whole wallet: the newest count transactions of all its addresses, a page at a time
+            // The newest count transactions of the one address, or of all addresses of the wallet, a page at a time
             const known = await wallet.listKnownAddresses();
             const accounts = new Map<string, number>();
             for (const entry of known) {
                 accounts.set(entry.address, entry.accountIndex);
             }
+            const addresses = one ? [one] : known.map(entry => entry.address);
             const records: WalletTransactionRecord[] = [];
             let before: string | undefined;
             do {
-                const page = await fetchWalletTransactions(known.map(entry => entry.address), Math.min(HISTORY_PAGE_SIZE, count - records.length), before);
+                const page = await fetchWalletTransactions(addresses, Math.min(HISTORY_PAGE_SIZE, count - records.length), before);
                 records.push(...page.transactions);
                 before = page.transactions.length > 0 && page.next ? page.next : undefined;
             } while (before !== undefined && records.length < count);
             if (records.length === 0) {
-                printLine('No transactions for the addresses of this wallet');
+                printLine(one ? `No transactions for ${one}` : 'No transactions for the addresses of this wallet');
                 return;
             }
 
-            printLine('\nTransactions of the wallet, newest first:');
-            printLine('='.repeat(180));
-            printLine(`${'Time (UTC)'.padEnd(19)}  Acct  ${'What'.padEnd(14)} ${'Wallet address'.padEnd(52)} ${'Amount'.padStart(16)}  Transaction ID`);
-            printLine('-'.repeat(180));
+            printLine(one ? `\nTransactions of ${one}, newest first:` : '\nTransactions of the wallet, newest first:');
+            printLine('='.repeat(193));
+            printLine(`${'Time (UTC)'.padEnd(19)}  Acct  ${'What'.padEnd(14)} ${'Wallet address'.padEnd(52)} ${'Amount'.padStart(16)}  ${'Fee'.padStart(11)}  Transaction ID`);
+            printLine('-'.repeat(193));
             for (const record of records.slice(0, count)) {
                 for (const row of walletTransactionRows(record, accounts)) {
                     printLine(row);
                 }
             }
-            printLine('='.repeat(180));
+            printLine('='.repeat(193));
 
         } catch (error) {
             printError(`Failed to list transactions: ${describeApiError(error)}`);
@@ -1524,7 +1503,9 @@ export const getBestBlockHashCmd: CommandDef = {
 };
 
 /**
- * gettransaction: one transaction by its id, read from the read mirror; a transaction the mirror has is in a block and final
+ * gettransaction: one transaction by its id, read from the read mirror; a transaction the mirror has is in a block and final.
+ * The fee the sender paid on top of the amount is shown beside it as a negative amount, as listtransactions shows it; a
+ * transaction that paid none (a mint, a bootstrap transaction) has no fee field
  */
 export const getTransactionCmd: CommandDef = {
     name: 'gettransaction',
@@ -1548,7 +1529,7 @@ export const getTransactionCmd: CommandDef = {
                 printError(`Transaction ${txid} was not found on the read mirror: it is not in a block yet, or the mirror has not received its block yet`);
                 return;
             }
-            printLine(JSON.stringify({ txid: tx.txid, amount: new Decimal(tx.amount).toFixed(8), asset: tx.asset, blockheight: tx.blockCount, time: Math.floor(tx.timestamp / 1000), type: tx.type, from: tx.from, to: tx.to, method: tx.method }, null, 2));
+            printLine(JSON.stringify({ txid: tx.txid, amount: new Decimal(tx.amount).toFixed(8), fee: tx.fee ? new Decimal(tx.fee.amount).negated().toFixed(AMOUNT_DECIMALS) : undefined, asset: tx.asset, blockheight: tx.blockCount, time: Math.floor(tx.timestamp / 1000), type: tx.type, from: tx.from, to: tx.to, method: tx.method }, null, 2));
         } catch (error) {
             printError(`gettransaction failed: ${describeApiError(error)}`);
         }

@@ -26,7 +26,7 @@ import { splitArgs, registerCommand, startRepl, askShell } from '../src/cli/shel
 import { promptConfirm, promptPassword } from '../src/cli/input';
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
-import { walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, formatTransactionRow, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 /** The BIP-39 test phrase of 24 words */
 const MNEMONIC = `${'abandon '.repeat(23)}art`;
@@ -114,10 +114,9 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     if (url === `/api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(CONTRACT_NAME))}`) return reply(200, { key: NSkey.contractByName(CONTRACT_NAME), value: CONTRACT, height: 42 });
     if (url === `/api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(BROKEN_NAME))}`) return reply(200, { key: NSkey.contractByName(BROKEN_NAME), value: 'not an address', height: 42 });
     if (url.startsWith('/api/v1/cell?key=')) return reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'Cell not found', details: { height: 42 } });
-    if (url === `/api/v1/accounts/${ADDRESS0}/transactions?limit=20`) {
-        return reply(200, { transactions: [{ txid: 'a'.repeat(64), type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000000, blockCount: 7 }] });
-    }
-    if (url === `/api/v1/transactions/${TXID}`) return reply(200, { txid: TXID, type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000123, blockCount: 7, position: 0 });
+    if (url === `/api/v1/transactions/${TXID}`) return reply(200, { txid: TXID, type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000123, blockCount: 7, position: 0, fee: { amount: '0.01', asset: 'SBRIT' } });
+    // A mint: a transaction that paid no fee, so its record has none
+    if (url === `/api/v1/transactions/${'c'.repeat(64)}`) return reply(200, { txid: 'c'.repeat(64), type: 'mint', from: OTHER, to: ADDRESS0, amount: '5', asset: 'SBRIT', timestamp: 1760700000123, blockCount: 1, position: 0 });
     if (url === `/api/v1/contracts/${CONTRACT}`) return reply(200, { cid: CONTRACT, codeHash: '1'.repeat(64), sandboxHash: '2'.repeat(64), location: 'file_system' });
     if (url.startsWith('/api/v1/transactions/')) return reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'Transaction not found', details: { txid: url.slice('/api/v1/transactions/'.length), height: 42 } });
     if (url.startsWith('/api/v1/accounts/')) return reply(200, { address: decodeURIComponent(url.slice('/api/v1/accounts/'.length)), balance: '0', sequence: 0 });
@@ -360,13 +359,27 @@ describe('Wallet commands', () => {
         assert.match(output(), new RegExp(`Address:\\s+${ADDRESS0}`));
         assert.match(output(), /Balance:\s+2 SBRIT/);
         assert.match(output(), /Sequence: 1/);
-        reset();
-        await walletTransactionsCmd.handler([ADDRESS0]);
-        assert.match(output(), new RegExp(`Transactions of ${ADDRESS0}`));
-        assert.match(output(), /received/);
-        assert.match(output(), new RegExp(OTHER));
-        assert.match(output(), new RegExp('a'.repeat(64)));
-        assert.deepEqual(mirrorRequests, [`GET /api/v1/accounts/${ADDRESS0}/transactions?limit=20`]);
+        // One address is read with the wallet history too, asked for that address alone: the row holds the fee the address paid
+        const savedPages = historyPages;
+        historyPages = { first: { transactions: [
+            { txid: 'b'.repeat(64), type: 'transfer', from: ADDRESS0, to: OTHER, amount: '0.5', asset: 'SBRIT', timestamp: 1760700001000, blockCount: 8, position: 0, fee: { amount: '0.01', asset: 'SBRIT' }, balanceChanges: [{ address: ADDRESS0, role: 'sent', change: '-0.51' }] },
+            { txid: 'a'.repeat(64), type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000000, blockCount: 7, position: 0, fee: { amount: '0.01', asset: 'SBRIT' }, balanceChanges: [{ address: ADDRESS0, role: 'received', change: '2' }] }
+        ], next: null } };
+        try {
+            reset();
+            await walletTransactionsCmd.handler([ADDRESS0]);
+            assert.deepEqual(errors, []);
+            assert.match(output(), new RegExp(`Transactions of ${ADDRESS0}`));
+            const rows = lines.filter(line => /^\d{4}-\d\d-\d\d /.test(line));
+            assert.equal(rows.length, 2);
+            assert.match(rows[0], new RegExp(`\\s0\\s+send\\s+${ADDRESS0}\\s+-0\\.50000000\\s+-0\\.01000000\\s+${'b'.repeat(64)}$`));
+            assert.match(rows[1], new RegExp(`\\s0\\s+receive\\s+${ADDRESS0}\\s+2\\.00000000\\s+${'a'.repeat(64)}$`));
+            assert.equal(rows[1].includes('-0.01'), false);
+            assert.deepEqual(historyQueries, [{ addresses: [ADDRESS0], limit: 20 }]);
+            assert.deepEqual(mirrorRequests, ['POST /api/v1/transactions/query']);
+        } finally {
+            historyPages = savedPages;
+        }
 
         // What was an account number and an address index is refused before any request, and so is an address of another wallet
         for (const [command, args, message] of [
@@ -385,14 +398,6 @@ describe('Wallet commands', () => {
             assert.equal(output(), '');
             assert.deepEqual([mirrorRequests, nodeRequests], [[], []]);
         }
-    });
-
-    it('formats a history row with the direction seen from the wallet address', () => {
-        const row = formatTransactionRow({ txid: 'f'.repeat(64), type: 'transfer', from: ADDRESS0, to: OTHER, amount: '1', timestamp: 1760700000000 }, ADDRESS0);
-        assert.match(row, /sent/);
-        assert.match(row, new RegExp(OTHER));
-        const call = formatTransactionRow({ txid: 'f'.repeat(64), type: 'contract_call', from: ADDRESS0, to: OTHER, amount: '0', timestamp: 0, method: 'register' }, ADDRESS0);
-        assert.match(call, /call register/);
     });
 
     it('sendtoaddress stops on bad arguments, the wrong asset, an unknown sender and a short balance before any prompt', async () => {
@@ -445,7 +450,11 @@ describe('Wallet commands', () => {
     it('gettransaction prints the transaction of the mirror and reports an unknown or malformed id', async () => {
         reset();
         await getTransactionCmd.handler([TXID.toUpperCase()]);
-        assert.deepEqual(JSON.parse(output()), { txid: TXID, amount: '2.00000000', asset: 'SBRIT', blockheight: 7, time: 1760700000, type: 'transfer', from: OTHER, to: ADDRESS0 });
+        assert.deepEqual(JSON.parse(output()), { txid: TXID, amount: '2.00000000', fee: '-0.01000000', asset: 'SBRIT', blockheight: 7, time: 1760700000, type: 'transfer', from: OTHER, to: ADDRESS0 });
+        // A transaction that paid no fee has no fee field
+        reset();
+        await getTransactionCmd.handler(['c'.repeat(64)]);
+        assert.deepEqual(JSON.parse(output()), { txid: 'c'.repeat(64), amount: '5.00000000', asset: 'SBRIT', blockheight: 1, time: 1760700000, type: 'mint', from: OTHER, to: ADDRESS0 });
         reset();
         await getTransactionCmd.handler(['b'.repeat(64)]);
         assert.match(errors.join('\n'), /was not found on the read mirror/);
@@ -1011,8 +1020,10 @@ describe('Wallet commands', () => {
             assert.deepEqual(errors, []);
             const rows = lines.filter(line => /^\d{4}-\d\d-\d\d /.test(line));
             assert.equal(rows.length, 4);
-            assert.match(rows[0], new RegExp(`^2025-10-17 11:20:09\\s+0\\s+call register\\s+${ADDRESS0}\\s+0\\.00000000\\s+${'5'.repeat(64)}$`));
-            assert.match(rows[1], new RegExp(`\\s0\\s+send\\s+${ADDRESS0}\\s+-1\\.00000000\\s+${'4'.repeat(64)}$`));
+            // The fee stands beside the amount on the row of the address that paid it, and on no other row
+            assert.match(rows[0], new RegExp(`^2025-10-17 11:20:09\\s+0\\s+call register\\s+${ADDRESS0}\\s+0\\.00000000\\s+-0\\.01000000\\s+${'5'.repeat(64)}$`));
+            assert.match(rows[1], new RegExp(`\\s0\\s+send\\s+${ADDRESS0}\\s+-1\\.00000000\\s+-0\\.01000000\\s+${'4'.repeat(64)}$`));
+            assert.equal(rows[2].includes('-0.01') || rows[3].includes('-0.01'), false);
             assert.match(rows[2], new RegExp(`\\s1\\s+receive\\s+${addressOf(1, 5)}\\s+1\\.00000000\\s+${'4'.repeat(64)}$`));
             assert.match(rows[3], new RegExp(`\\s0\\s+receive\\s+${ADDRESS0}\\s+3\\.00000000\\s+${'1'.repeat(64)}$`));
             assert.deepEqual(historyQueries, [{ addresses: tracked, limit: 20 }, { addresses: tracked, limit: 18, before: 'p2' }]);
