@@ -24,9 +24,10 @@ process.env.NETWORK = 'devnet';
 delete process.env.CHAIN_ID;
 
 import { configureApi, configureReadApi } from 'streembit-bc-sdk/api';
-import { configureNetwork, createWalletFile, deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, createKeyPair, encodePublicKey, encodeSecret, validateAddress, walletSchemeOf } from 'streembit-bc-sdk';
+import { configureNetwork, createWalletFile, deriveFromSeed, seedFromMnemonic, createUserAddress, createContractAddress, createKeyPair, encodePublicKey, encodeSecret, validateAddress, walletSchemeOf, buildTransferTx, signTransaction, computeTxId } from 'streembit-bc-sdk';
 import { NSkey, CHAIN_ID, CHAIN_VERSION } from 'streembit-bc-types';
-import type { Transaction, NetworkName } from 'streembit-bc-types';
+import { AssetId } from 'streembit-bc-types';
+import type { Transaction, NetworkName, DetachedSignatures } from 'streembit-bc-types';
 import { HDWallet } from '../src/wallet';
 import { PassThrough } from 'node:stream';
 import { splitArgs, registerCommand, startRepl, askShell } from '../src/cli/shell';
@@ -34,7 +35,7 @@ import { promptConfirm, promptPassword, promptPasswordWithRequirements } from '.
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
 import chalk from 'chalk';
-import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 // The printed lines are compared as text: the colour of an error line is turned off, so that the tests give the same result at a terminal, where it is on
 chalk.level = 0;
@@ -51,7 +52,8 @@ const PASSWORD = 'Wallet-File#2026';
 const addressOf = (accountIndex: number, addressIndex: number): string => deriveFromSeed(seedFromMnemonic(MNEMONIC), WALLET_SCHEME, accountIndex, addressIndex).address;
 const ADDRESS0 = addressOf(0, 0);
 // The keys below are in no wallet
-const OTHER = createUserAddress(createKeyPair(WALLET_SCHEME));
+const OTHER_KEY = createKeyPair(WALLET_SCHEME);
+const OTHER = createUserAddress(OTHER_KEY);
 const CONTRACT = createContractAddress('dist/node/smart-contracts/demo.js', createKeyPair(WALLET_SCHEME));
 // A key that is in no wallet, as the registered key of a node, with its address; the mirror gives the address a balance.
 // A person handles it as two strings: the public key string (P...) and the secret string (S...)
@@ -68,10 +70,17 @@ const SUBMITTED_TXID = 'c'.repeat(64);
 let server: Server;
 let node: Server;
 let nodeRequests: string[] = [];
+// What the fake node accepted: the transaction of each submission and, at the same index, the public keys and signatures sent beside it
 let submitted: Array<Record<string, unknown>> = [];
+let submittedDetached: DetachedSignatures[] = [];
 // The chain id the fake mirror reports, the requests it received, and how the fake node answers the faucet route with the bodies it received there
 let mirrorChainId: number = CHAIN_ID.DEVNET_1;
 let mirrorRequests: string[] = [];
+// A transfer in a block of the fake mirror, signed by NODE_KEY as signTransaction signs: its id, the transaction with its compact signature, the address and the signature hash
+// that signature names, and the public key and the signature entries sent beside it. Made once, before the tests
+let chainTx: { txid: string; transaction: Transaction; detached: DetachedSignatures; signatureHash: string };
+// The fake mirror answers the three signature reads with content that is not what was asked: another key, other entries, another amount
+let mirrorTampers = false;
 // Accounts a test adds to the fake mirror, by address; address 0 of the wallet and the node key hold 2 SBRIT at sequence 1, every other address is unseen
 const mirrorAccounts = new Map<string, { balance: string; sequence: number }>();
 type FaucetAnswer = 'included' | 'pending' | 'mainnet' | 'validator' | 'funded' | 'empty' | 'rejected';
@@ -122,6 +131,12 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
         return;
     }
     if (url === '/api/v1/status') return reply(200, { chainId: mirrorChainId, version: CHAIN_VERSION.V1, network: 'devnet', height: 42, tip: 'ab'.repeat(32) });
+    // The mirror's three signature reads: the public key of an address, the signature entries of a signature hash, and a transaction with its signers
+    if (url === `/api/v1/accounts/${NODE_KEY_ADDRESS}/publickey`) return reply(200, { address: NODE_KEY_ADDRESS, publicKey: mirrorTampers ? { keysource: 'key', publickey: OTHER_KEY.publickey, scheme: OTHER_KEY.scheme } : chainTx.detached.publicKeys[NODE_KEY_ADDRESS], blockCount: 3 });
+    if (url.startsWith('/api/v1/accounts/') && url.endsWith('/publickey')) return reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'Public key not found', details: { height: 42 } });
+    if (url === `/api/v1/signatures/${chainTx.signatureHash}`) return reply(200, { hash: chainTx.signatureHash, signature: mirrorTampers ? [...chainTx.detached.signatures[chainTx.signatureHash]].reverse() : chainTx.detached.signatures[chainTx.signatureHash], blockCount: 9 });
+    if (url.startsWith('/api/v1/signatures/')) return reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'Signatures not found', details: { height: 42 } });
+    if (url === `/api/v1/transactions/${chainTx.txid}/signatures`) return reply(200, { txid: chainTx.txid, blockCount: 9, position: 2, transaction: mirrorTampers ? { ...chainTx.transaction, amount: '900' } : chainTx.transaction, signers: [{ address: NODE_KEY_ADDRESS, publicKey: chainTx.detached.publicKeys[NODE_KEY_ADDRESS], signatureHash: chainTx.signatureHash, signature: chainTx.detached.signatures[chainTx.signatureHash] }] });
     const added = url.startsWith('/api/v1/accounts/') ? mirrorAccounts.get(decodeURIComponent(url.slice('/api/v1/accounts/'.length))) : undefined;
     if (added) return reply(200, { address: decodeURIComponent(url.slice('/api/v1/accounts/'.length)), ...added });
     if (url === `/api/v1/accounts/${ADDRESS0}`) return reply(200, { address: ADDRESS0, balance: '2', sequence: 1 });
@@ -151,9 +166,13 @@ function handleNode(req: IncomingMessage, res: ServerResponse): void {
     req.on('data', chunk => { text += chunk; });
     req.on('end', () => {
         if (req.method === 'POST' && url === '/api/v1/transactions') {
-            const tx = JSON.parse(text) as Record<string, unknown>;
+            // The body is the submission: the transaction with the public keys and signatures of its signers beside it. A transaction sent alone is refused, as the node refuses it
+            const submission = JSON.parse(text) as { transaction?: Record<string, unknown>; detached?: DetachedSignatures };
+            const tx = submission.transaction;
+            if (!tx || !submission.detached) return reply(400, { error: 'ERR_INVALID_TRANSACTION', message: 'Request body must carry the transaction object', details: { field: 'transaction' } });
             if (tx.sequence !== 3) return reply(400, { error: 'ERR_INVALID_SEQUENCE', message: `Transaction carries sequence ${tx.sequence}, the chain expects 3`, details: { field: 'sequence', expected: 3 } });
             submitted.push(tx);
+            submittedDetached.push(submission.detached);
             return reply(200, { txid: SUBMITTED_TXID, status: 'included' });
         }
         if (req.method === 'POST' && url === '/api/v1/faucet') {
@@ -193,6 +212,8 @@ describe('Wallet commands', () => {
         // The wallet file of the tests: written once with light key derivation settings, which the file carries, and opened as the CLI opens any wallet file
         fs.writeFileSync(path.join(tempDir, 'wallet.json'), JSON.stringify(await createWalletFile(MNEMONIC, PASSWORD, { network: 'devnet', scheme: WALLET_SCHEME, metadata: {}, kdfParams: { N: 16, r: 1, p: 1, dkLen: 32 } })));
         await HDWallet.initialize(PASSWORD);
+        const signed = await signTransaction(buildTransferTx({ from: NODE_KEY_ADDRESS, to: OTHER, amount: '1.5', asset: AssetId.SBRIT, sequence: 1 }), [NODE_KEY]);
+        chainTx = { txid: computeTxId(signed.transaction), transaction: signed.transaction, detached: signed.detached, signatureHash: signed.transaction.signature[0].signature[0] };
         console.log = (message?: unknown) => { lines.push(String(message)); };
         console.error = (message?: unknown) => { errors.push(String(message)); };
     });
@@ -210,6 +231,7 @@ describe('Wallet commands', () => {
         errors = [];
         nodeRequests = [];
         submitted = [];
+        submittedDetached = [];
         mirrorRequests = [];
         faucetBodies = [];
         historyQueries = [];
@@ -630,6 +652,65 @@ describe('Wallet commands', () => {
         assert.deepEqual(nodeRequests, []);
     });
 
+    it('getpublickey, getsignature and gettransactionsignatures print what the mirror has for an address, a signature hash and a transaction id, each with one request', async () => {
+        const publicKey = encodePublicKey(NODE_KEY);
+        const entries = chainTx.detached.signatures[chainTx.signatureHash];
+        reset();
+        await getPublicKeyCmd.handler([NODE_KEY_ADDRESS]);
+        assert.deepEqual(JSON.parse(output()), { address: NODE_KEY_ADDRESS, publickey: publicKey, scheme: WALLET_SCHEME, blockheight: 3 });
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/accounts/${NODE_KEY_ADDRESS}/publickey`]);
+        // A hash and a transaction id typed in upper case are asked in lower case, as the mirror keeps them
+        reset();
+        await getSignatureCmd.handler([chainTx.signatureHash.toUpperCase()]);
+        assert.deepEqual(JSON.parse(output()), { hash: chainTx.signatureHash, signature: entries, blockheight: 9 });
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/signatures/${chainTx.signatureHash}`]);
+        reset();
+        await getTransactionSignaturesCmd.handler([chainTx.txid.toUpperCase()]);
+        assert.deepEqual(JSON.parse(output()), { txid: chainTx.txid, blockheight: 9, position: 2, transaction: JSON.parse(JSON.stringify(chainTx.transaction)), signers: [{ address: NODE_KEY_ADDRESS, publickey: publicKey, scheme: WALLET_SCHEME, signaturehash: chainTx.signatureHash, signature: entries }] });
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/transactions/${chainTx.txid}/signatures`]);
+        assert.deepEqual([errors, nodeRequests], [[], []]);
+    });
+
+    it('getpublickey, getsignature and gettransactionsignatures report what the mirror does not have as not found, and stop on a malformed argument before any request', async () => {
+        reset();
+        await getPublicKeyCmd.handler([OTHER]);
+        await getSignatureCmd.handler(['b'.repeat(64)]);
+        await getTransactionSignaturesCmd.handler(['b'.repeat(64)]);
+        assert.equal(errors.length, 3);
+        for (const error of errors) assert.match(error, /was not found on the read mirror/);
+        assert.equal(mirrorRequests.length, 3);
+        assert.deepEqual(lines, []);
+        reset();
+        await getPublicKeyCmd.handler(['not-an-address']);
+        await getSignatureCmd.handler(['xyz']);
+        await getTransactionSignaturesCmd.handler(['a'.repeat(63)]);
+        assert.match(errors[0], /Invalid Streembit address format/);
+        assert.match(errors[1], /The signature hash must be 64 hexadecimal characters/);
+        assert.match(errors[2], /The transaction id must be 64 hexadecimal characters/);
+        await getPublicKeyCmd.handler([]);
+        await getSignatureCmd.handler([chainTx.signatureHash, 'more']);
+        await getTransactionSignaturesCmd.handler([]);
+        assert.deepEqual(errors.slice(3).map(error => chalk.reset(error).replace(/^.*Usage: /, 'Usage: ')), ['Usage: getpublickey <address>', 'Usage: getsignature <signature hash>', 'Usage: gettransactionsignatures <txid>']);
+        assert.deepEqual([lines, mirrorRequests, nodeRequests], [[], [], []]);
+    });
+
+    it('getpublickey, getsignature and gettransactionsignatures print nothing of an answer the SDK refuses: a key of another address, entries of another hash, a transaction of another id', async () => {
+        reset();
+        mirrorTampers = true;
+        try {
+            await getPublicKeyCmd.handler([NODE_KEY_ADDRESS]);
+            await getSignatureCmd.handler([chainTx.signatureHash]);
+            await getTransactionSignaturesCmd.handler([chainTx.txid]);
+        } finally {
+            mirrorTampers = false;
+        }
+        assert.match(errors[0], /getpublickey failed: .*does not give the address/);
+        assert.match(errors[1], /getsignature failed: .*do not give the signature hash/);
+        assert.match(errors[2], /gettransactionsignatures failed: .*whose id is/);
+        assert.equal(errors.length, 3);
+        assert.deepEqual(lines, []);
+    });
+
     it('the Bitcoin CLI wallet commands answer from the wallet file and the mirror', async () => {
         reset();
         await getBalanceCmd.handler([]);
@@ -676,9 +757,12 @@ describe('Wallet commands', () => {
         assert.equal(submitted[0].sequence, 3);
         // Built for the chain and the protocol version of the registered network
         assert.deepEqual([submitted[0].chainId, submitted[0].version], [CHAIN_ID.DEVNET_1, CHAIN_VERSION.V1]);
-        // Signed with the wallet's key of the sender address
+        // Signed with the wallet's key of the sender address: the signature names the address, and the key sent beside the transaction is the wallet's
         const signed = submitted[0] as unknown as Transaction;
-        assert.deepEqual(signed.signature.map(sig => sig.publickey), [HDWallet.getInstance().getAccount(0, 0).publickey]);
+        assert.deepEqual(signed.signature.map(sig => [sig.keysource, sig.publickey, sig.signaturesource]), [['location', [ADDRESS0], 'hash']]);
+        assert.deepEqual(Object.keys(submittedDetached[0].publicKeys), [ADDRESS0]);
+        assert.deepEqual(submittedDetached[0].publicKeys[ADDRESS0].publickey, HDWallet.getInstance().getAccount(0, 0).publickey);
+        assert.deepEqual(Object.keys(submittedDetached[0].signatures), signed.signature[0].signature);
         assert.equal(HDWallet.getInstance().getAccount(0, 0).scheme, WALLET_SCHEME);
         reset();
         await sendToAddressCmd.handler([ADDRESS0, OTHER, 'SBRIT', '0.5', '--yes']);
@@ -905,9 +989,11 @@ describe('Wallet commands', () => {
         assert.equal(submitted[0].to, CONTRACT);
         assert.equal(submitted[0].method, 'register');
         assert.equal(submitted[0].sequence, 3);
-        // Signed with the given key, not with one of the wallet
+        // Signed with the given key, not with one of the wallet: the signature names the address of the key, and the key is sent beside the transaction
         const signed = submitted[0] as unknown as Transaction;
-        assert.deepEqual(signed.signature.map(sig => sig.publickey), [NODE_KEY.publickey]);
+        assert.deepEqual(signed.signature.map(sig => [sig.keysource, sig.publickey, sig.signaturesource]), [['location', [NODE_KEY_ADDRESS], 'hash']]);
+        assert.deepEqual(Object.keys(submittedDetached[0].publicKeys), [NODE_KEY_ADDRESS]);
+        assert.deepEqual(submittedDetached[0].publicKeys[NODE_KEY_ADDRESS].publickey, NODE_KEY.publickey);
         // The status, the sender's account and the contract are read from the mirror, as without the option
         assert.deepEqual(mirrorRequests, ['GET /api/v1/status', `GET /api/v1/accounts/${NODE_KEY_ADDRESS}`, `GET /api/v1/contracts/${CONTRACT}`]);
 

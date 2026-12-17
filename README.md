@@ -125,6 +125,9 @@ means the same thing in both.
 | `sendtoaddress <from> <to> SBRIT <amount> [--yes]` | the node CLI's form of the same |
 | `listtransactions [label] [count] [skip]` | the wallet's history as a JSON array, oldest first: the newest `count` entries (default 10) after skipping the newest `skip`; `label` keeps the entries of the addresses with that label, `*` means all |
 | `gettransaction <txid>` | `txid`, `amount`, `fee` (negative, absent when none was paid), `asset`, `blockheight`, `time`, `type`, `from`, `to`; a transaction the mirror has is final |
+| `getpublickey <address>` | `address`, `publickey` (the public key string, as `getaddress` takes it), `scheme`, `blockheight` (the block that carried the key first): the key a signer's address stands for; opens no wallet |
+| `getsignature <signature hash>` | `hash`, `signature` (the entries, in the order of their scheme), `blockheight`: the signature a signature hash of a transaction or a block header stands for; opens no wallet |
+| `gettransactionsignatures <txid>` | `txid`, `blockheight`, `position`, `transaction` (as the chain holds it: each signature names the signer's address and the signature hash) and `signers`, one per signature, each with `address`, `publickey`, `scheme`, `signaturehash`, `signature`; the SDK verified every signature before it is printed; opens no wallet |
 | `walletpassphrasechange` | change the wallet file's password, at the prompts |
 | `backupwallet <file>` | copy the wallet file; never overwrites |
 

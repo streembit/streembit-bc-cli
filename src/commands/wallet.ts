@@ -15,12 +15,12 @@
 
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
-import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, txToString, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
+import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, encodePublicKey, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
 import type { WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
-import type { Transaction, TxSignParam } from 'streembit-bc-types';
+import type { Transaction, TxSignParam, TransactionSubmission } from 'streembit-bc-types';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import Decimal from 'decimal.js';
@@ -444,12 +444,14 @@ export const walletAddAccountCmd: CommandDef = {
 };
 
 /**
- * Sign the transaction with the sender's key pair and return the JSON the node receives.
- * The submission, and the second one with the sequence the node names when the mirror was behind, is the SDK's
+ * Sign the transaction with the sender's key pair and return the submission the node receives, as the SDK's
+ * signTransaction gives it: the transaction, whose signature names the signer's address and the hash of the
+ * signature, with the public key and the signature themselves beside it.
+ * Sending it, and sending it a second time with the sequence the node names when the mirror was behind, is the SDK's
  * submitWithSequenceRetry: it calls this for each sequence it submits.
  */
-async function signedJson(tx: Transaction, signer: TxSignParam): Promise<string> {
-    return txToString(await signTransaction(tx, [signer]));
+async function signedSubmission(tx: Transaction, signer: TxSignParam): Promise<TransactionSubmission> {
+    return signTransaction(tx, [signer]);
 }
 
 /**
@@ -549,7 +551,7 @@ export const sendToAddressCmd: CommandDef = {
             }
 
             const transfer: TransferParams = { from, to, amount, asset: AssetId.SBRIT, sequence: info.sequence + 1 };
-            const result = await submitWithSequenceRetry(transfer.sequence, sequence => signedJson(buildTransferTx({ ...transfer, sequence }), sender));
+            const result = await submitWithSequenceRetry(transfer.sequence, sequence => signedSubmission(buildTransferTx({ ...transfer, sequence }), sender));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);
             }
@@ -1440,7 +1442,7 @@ export const contractCallSendCmd: CommandDef = {
             }
 
             const call: ContractCallParams = { from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount, sequence: info.sequence + 1 };
-            const result = await submitWithSequenceRetry(call.sequence, sequence => signedJson(buildContractCallTx({ ...call, sequence }), senderKey));
+            const result = await submitWithSequenceRetry(call.sequence, sequence => signedSubmission(buildContractCallTx({ ...call, sequence }), senderKey));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);
             }
@@ -1508,6 +1510,112 @@ export const getTransactionCmd: CommandDef = {
             printLine(JSON.stringify({ txid: tx.txid, amount: new Decimal(tx.amount).toFixed(8), fee: tx.fee ? new Decimal(tx.fee.amount).negated().toFixed(AMOUNT_DECIMALS) : undefined, asset: tx.asset, blockheight: tx.blockCount, time: Math.floor(tx.timestamp / 1000), type: tx.type, from: tx.from, to: tx.to, method: tx.method }, null, 2));
         } catch (error) {
             printError(`gettransaction failed: ${describeApiError(error)}`);
+        }
+    }
+};
+
+/**
+ * getpublickey: the public key of an address, read from the read mirror, with the block that carried it first. A
+ * transaction and a block header name a signer by its address; this is the key the address stands for. The key is
+ * printed as its public key string, the form getaddress takes. The SDK's fetchPublicKey refuses an answer whose key
+ * does not give the address, so nothing is checked here. No wallet.
+ */
+export const getPublicKeyCmd: CommandDef = {
+    name: 'getpublickey',
+    summary: 'The public key of an address as JSON',
+    usage: 'getpublickey <address>',
+    handler: async (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length !== 1) {
+                printError('Usage: getpublickey <address>');
+                return;
+            }
+            const address = positional[0];
+            if (!validateAddress(address)) {
+                printError('Invalid Streembit address format.');
+                return;
+            }
+
+            const record = await fetchPublicKey(address);
+            if (!record) {
+                printError(`The public key of ${address} was not found on the read mirror: the address has signed nothing that is in a block, or the mirror has not received its block yet`);
+                return;
+            }
+            printLine(JSON.stringify({ address: record.address, publickey: encodePublicKey(record.publicKey), scheme: record.publicKey.scheme, blockheight: record.blockCount }, null, 2));
+        } catch (error) {
+            printError(`getpublickey failed: ${describeApiError(error)}`);
+        }
+    }
+};
+
+/**
+ * getsignature: the signature entries of a signature hash, read from the read mirror, with the block that carried
+ * them first. A transaction and a block header name a signature by its hash; these are the entries the hash stands
+ * for, in the order of their scheme. The SDK's fetchSignature refuses an answer whose entries do not give the hash,
+ * so nothing is checked here. No wallet.
+ */
+export const getSignatureCmd: CommandDef = {
+    name: 'getsignature',
+    summary: 'The signature of a signature hash as JSON',
+    usage: 'getsignature <signature hash>',
+    handler: async (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length !== 1) {
+                printError('Usage: getsignature <signature hash>');
+                return;
+            }
+            const hash = positional[0].toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(hash)) {
+                printError('The signature hash must be 64 hexadecimal characters');
+                return;
+            }
+
+            const record = await fetchSignature(hash);
+            if (!record) {
+                printError(`The signature of the signature hash ${hash} was not found on the read mirror: it is not in a block, or the mirror has not received its block yet`);
+                return;
+            }
+            printLine(JSON.stringify({ hash: record.hash, signature: record.signature, blockheight: record.blockCount }, null, 2));
+        } catch (error) {
+            printError(`getsignature failed: ${describeApiError(error)}`);
+        }
+    }
+};
+
+/**
+ * gettransactionsignatures: one transaction as the chain holds it, with the public key and the signature of each of
+ * its signers, read from the read mirror in one request. The SDK's fetchTransactionSignatures answers only a
+ * transaction that gives the id asked and whose signatures verify with the keys answered, and refuses any other, so
+ * what is printed here is verified and nothing is checked here. No wallet.
+ */
+export const getTransactionSignaturesCmd: CommandDef = {
+    name: 'gettransactionsignatures',
+    summary: 'One transaction with the public keys and signatures of its signers as JSON',
+    usage: 'gettransactionsignatures <txid>',
+    handler: async (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length !== 1) {
+                printError('Usage: gettransactionsignatures <txid>');
+                return;
+            }
+            const txid = positional[0].toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(txid)) {
+                printError('The transaction id must be 64 hexadecimal characters');
+                return;
+            }
+
+            const record = await fetchTransactionSignatures(txid);
+            if (!record) {
+                printError(`Transaction ${txid} was not found on the read mirror: it is not in a block yet, or the mirror has not received its block yet`);
+                return;
+            }
+            const signers = record.signers.map(signer => ({ address: signer.address, publickey: encodePublicKey(signer.publicKey), scheme: signer.publicKey.scheme, signaturehash: signer.signatureHash, signature: signer.signature }));
+            printLine(JSON.stringify({ txid: record.txid, blockheight: record.blockCount, position: record.position, transaction: record.transaction, signers }, null, 2));
+        } catch (error) {
+            printError(`gettransactionsignatures failed: ${describeApiError(error)}`);
         }
     }
 };
@@ -1677,6 +1785,9 @@ export const walletCommands: CommandDef[] = [
     getNewAddressCmd,
     getBestBlockHashCmd,
     getTransactionCmd,
+    getPublicKeyCmd,
+    getSignatureCmd,
+    getTransactionSignaturesCmd,
     getContractCmd,
     getNodeCmd,
     getValidatorCmd,
