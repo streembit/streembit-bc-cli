@@ -32,8 +32,8 @@ import { WalletPath, Network, ChainId } from '../src/config';
 /** The BIP-39 test phrase of 24 words */
 const MNEMONIC = `${'abandon '.repeat(23)}art`;
 const PASSWORD = 'Wallet-File#2026';
-/** The scheme of a new wallet of the network of these tests, as the SDK gives it */
-const WALLET_SCHEME = walletSchemeOf('devnet');
+/** The scheme of a new wallet, as the SDK gives it */
+const WALLET_SCHEME = walletSchemeOf();
 /** The address of an account and address index of the test phrase, derived by the SDK with the scheme of a new wallet */
 const addressOf = (accountIndex: number, addressIndex: number): string => deriveFromSeed(seedFromMnemonic(MNEMONIC), WALLET_SCHEME, accountIndex, addressIndex).address;
 const ADDRESS0 = addressOf(0, 0);

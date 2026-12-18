@@ -42,8 +42,8 @@ chalk.level = 0;
 
 // The network of the tests, registered before the first contract address is made: a contract address holds the chain id of the registered network
 configureNetwork('devnet');
-/** The scheme of a new wallet of that network, as the SDK gives it: the one scheme its protocol version signs with */
-const WALLET_SCHEME = walletSchemeOf('devnet');
+/** The scheme of a new wallet, as the SDK gives it: the one scheme the protocol version signs with */
+const WALLET_SCHEME = walletSchemeOf();
 
 /** The BIP-39 test phrase of 24 words */
 const MNEMONIC = `${'abandon '.repeat(23)}art`;

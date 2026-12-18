@@ -6,7 +6,7 @@
 // SDK's client. It is the node's wallet/Wallet.ts with the node's storage replaced by the mirror's API.
 //
 // A key pair belongs to a signature scheme. A wallet has one scheme, the scheme field of its wallet file, and
-// derives every key with it: the SDK's walletSchemeOf(network), the scheme of the CLI's network, for a new wallet and
+// derives every key with it: the SDK's walletSchemeOf(), the scheme the protocol version accepts, for a new wallet and
 // for one restored from its phrase. The CLI states no scheme of its own; how the scheme derives a secret from the seed is the SDK's rule.
 //
 // Accounts and addresses are made in sequence by the SDK: discoverAddresses finds the used addresses,
@@ -113,8 +113,8 @@ export class HDWallet {
             throw new Error(validation.error);
         }
 
-        // Create new wallet instance: a new wallet, and one restored from its phrase, has the scheme the SDK gives for the CLI's network
-        const wallet = new HDWallet(walletSchemeOf(Network()), mnemonic, passphrase);
+        // Create new wallet instance: a new wallet, and one restored from its phrase, has the scheme the SDK gives
+        const wallet = new HDWallet(walletSchemeOf(), mnemonic, passphrase);
 
         // Store instance and password
         HDWallet.instance = wallet;
