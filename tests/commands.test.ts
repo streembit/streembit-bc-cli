@@ -35,7 +35,7 @@ import { promptConfirm, promptPassword, promptPasswordWithRequirements } from '.
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
 import chalk from 'chalk';
-import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, mintInfoCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 // The printed lines are compared as text: the colour of an error line is turned off, so that the tests give the same result at a terminal, where it is on
 chalk.level = 0;
@@ -130,6 +130,7 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
         });
         return;
     }
+    if (url === '/api/v1/mint') return reply(200, mintAnswer);
     if (url === '/api/v1/status') return reply(200, { chainId: mirrorChainId, version: CHAIN_VERSION.V1, network: 'devnet', height: 42, tip: 'ab'.repeat(32) });
     // The mirror's three signature reads: the public key of an address, the signature entries of a signature hash, and a transaction with its signers
     if (url === `/api/v1/accounts/${NODE_KEY_ADDRESS}/publickey`) return reply(200, { address: NODE_KEY_ADDRESS, publicKey: mirrorTampers ? { keysource: 'key', publickey: OTHER_KEY.publickey, scheme: OTHER_KEY.scheme } : chainTx.detached.publicKeys[NODE_KEY_ADDRESS], blockCount: 3 });
@@ -200,6 +201,9 @@ function port(of: Server): number {
 function output(): string {
     return lines.join('\n');
 }
+
+// What the mirror answers on its mint route
+let mintAnswer: Record<string, unknown> = {};
 
 describe('Wallet commands', () => {
     before(async () => {
@@ -518,6 +522,24 @@ describe('Wallet commands', () => {
         await getChainInfoCmd.handler([]);
         assert.match(output(), /Network:\s+devnet/);
         assert.match(output(), new RegExp(`Chain ID:\\s+${CHAIN_ID.DEVNET_1}\n`));
+    });
+
+    it('mintinfo prints the minted total and the two mint times of the mirror as date-times, with no slot and no milliseconds, with one request, and takes no argument', async () => {
+        reset();
+        mintAnswer = { totalMinted: '1400', maxSupply: '10000000', lastSlot: 7, lastMintTime: '2026-11-27T12:21:26.900Z', nextMintTime: '2026-11-27T12:23:26.000Z', intervalMilliSeconds: 120000, height: 42 };
+        await mintInfoCmd.handler([]);
+        assert.deepEqual(JSON.parse(output()), { totalminted: '1400', maxsupply: '10000000', lastminttime: '2026-11-27T12:21:26.900Z', nextminttime: '2026-11-27T12:23:26.000Z', intervalms: 120000, height: 42 });
+        assert.deepEqual(mirrorRequests, ['GET /api/v1/mint']);
+        assert.deepEqual(errors, []);
+        // Before the first mint and before the mint rules: nothing to show for the times
+        reset();
+        mintAnswer = { totalMinted: '0', maxSupply: '10000000', lastMintTime: null, nextMintTime: null, intervalMilliSeconds: null, height: 3 };
+        await mintInfoCmd.handler([]);
+        assert.deepEqual(JSON.parse(output()), { totalminted: '0', maxsupply: '10000000', lastminttime: null, nextminttime: null, intervalms: null, height: 3 });
+        reset();
+        await mintInfoCmd.handler(['now']);
+        assert.deepEqual(errors, ['Error: Usage: mintinfo']);
+        assert.deepEqual(mirrorRequests, []);
     });
 
     it('addressbalance answers any address and refuses a bad one', async () => {

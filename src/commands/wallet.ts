@@ -17,7 +17,7 @@ import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
 import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, encodePublicKey, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, fetchMintInfo, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
 import type { WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
 import type { Transaction, TxSignParam, TransactionSubmission } from 'streembit-bc-types';
@@ -1270,6 +1270,30 @@ export const getValidatorCmd: CommandDef = {
 };
 
 /**
+ * mintinfo: the SBRIT minted so far, the time of the latest mint and of the next one, as the mirror answers them.
+ * Each time is a date-time in ISO 8601, UTC. nextminttime is the scheduled end of the mint slot that is running; the
+ * mint follows when the Accountable Node submits it. intervalms is the length of a mint slot. Read from the mirror.
+ */
+export const mintInfoCmd: CommandDef = {
+    name: 'mintinfo',
+    summary: 'The total SBRIT minted, the latest mint time and the next mint time as JSON',
+    usage: 'mintinfo',
+    handler: async (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length !== 0) {
+                printError('Usage: mintinfo');
+                return;
+            }
+            const info = await fetchMintInfo();
+            printLine(JSON.stringify({ totalminted: info.totalMinted, maxsupply: info.maxSupply, lastminttime: info.lastMintTime, nextminttime: info.nextMintTime, intervalms: info.intervalMilliSeconds, height: info.height }, null, 2));
+        } catch (error) {
+            printError(`mintinfo failed: ${describeApiError(error)}`);
+        }
+    }
+};
+
+/**
  * The --data option of a contract call: a JSON object with field names, or a file that holds one.
  * @returns The object, or null after the error is printed
  */
@@ -1791,6 +1815,7 @@ export const walletCommands: CommandDef[] = [
     getContractCmd,
     getNodeCmd,
     getValidatorCmd,
+    mintInfoCmd,
     contractCallSendCmd,
     getBlockchainInfoCmd,
     validateAddressCmd,
