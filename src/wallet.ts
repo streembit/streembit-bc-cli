@@ -18,14 +18,13 @@
 import {
     generateMnemonic, validateMnemonic, normalizeMnemonic, seedFromMnemonic, deriveFromSeed, findWalletAccount,
     createWalletFile, openWalletFile, changeWalletPassword, validatePassword, walletSchemeOf,
-    trackedAccounts, knownAddressIndexes, withAddressLabel, addressLabel
+    trackedAccounts, knownAddressIndexes, withAddressLabel, addressLabel, sumAmounts
 } from 'streembit-bc-sdk';
 import type { WalletData, WalletMetadata, DerivedAccount, WalletAccount, WalletAddress } from 'streembit-bc-sdk';
 import { discoverAddresses, nextWalletAddress, addWalletAccount } from 'streembit-bc-sdk/api';
 import type { DiscoveredAddress } from 'streembit-bc-sdk/api';
 import { AssetId } from 'streembit-bc-types';
 import type { SignatureScheme } from 'streembit-bc-types';
-import Decimal from 'decimal.js';
 import { Network, WalletPath } from './config';
 import { logger } from './log';
 import { writeJsonToFile, readJsonFromFile, fileExists, ensureDir, withFileLock, keepReplacedCopy } from './files';
@@ -222,7 +221,6 @@ export class HDWallet {
     }> {
         const used = new Map((await this.discover()).map(entry => [entry.address, entry]));
         const knownAddresses = await this.listKnownAddresses();
-        let total = new Decimal(0);
         const addressSummaries: Array<{
             accountIndex: number;
             addressIndex: number;
@@ -239,11 +237,10 @@ export class HDWallet {
                 balances: new Map([[AssetId.SBRIT, balance]]),
                 sequence: used.get(entry.address)?.sequence ?? 0
             });
-            total = total.plus(balance);
         }
 
         return {
-            totals: new Map([[AssetId.SBRIT, total.toString()]]),
+            totals: new Map([[AssetId.SBRIT, sumAmounts(addressSummaries.map(entry => entry.balances.get(AssetId.SBRIT) ?? '0'))]]),
             addresses: addressSummaries
         };
     }

@@ -21,11 +21,10 @@
  */
 
 import { CommandDef, shellRunning } from '../cli/shell';
-import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes, configuredNetwork, configuredChainId } from 'streembit-bc-sdk';
+import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes, configuredNetwork, configuredChainId, balanceCovers, isHashId } from 'streembit-bc-sdk';
 import { fetchStatus, fetchAccount, fetchContract, createMultisigRequest, fetchMultisigRequests, fetchMultisigRequest, sendMultisigSignature, submitMultisigRequest } from 'streembit-bc-sdk/api';
-import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation } from 'streembit-bc-types';
+import { AssetId, SBRIT_FEE_AMOUNT } from 'streembit-bc-types';
 import type { PendingMultisigTx, PendingMultisigStatus, MultisigSubmission, SignerPublicKey, TxSignParam } from 'streembit-bc-types';
-import Decimal from 'decimal.js';
 import { parseArgs } from '../cli/args';
 import { hasTerminal, promptConfirm } from '../cli/input';
 import { printLine, printNote, printError } from '../cli/output';
@@ -33,7 +32,6 @@ import { openWallet, describeApiError, readCallData, secretKeyPair } from './wal
 
 const KEY_OPTIONS = '[--from <address> | --key-env <NAME>]';
 const MULTISIG_STATUSES: readonly string[] = ['pending', 'submitted', 'expired', 'stale'] satisfies PendingMultisigStatus[];
-const RECORD_ID_PATTERN = /^[0-9a-fA-F]{64}$/;
 
 /**
  * The signer of a multisig command, a key pair: the key of the secret string in the environment variable --key-env
@@ -88,7 +86,8 @@ function recordIdOption(options: Map<string, string>, usage: string): string | n
         printError(`Usage: ${usage}`);
         return null;
     }
-    if (!RECORD_ID_PATTERN.test(id)) {
+    // An id typed in upper case is taken too: it is lowered first
+    if (!isHashId(id.toLowerCase())) {
         printError(`Invalid request id: ${id}`);
         return null;
     }
@@ -175,11 +174,8 @@ export const multisigRequestCmd: CommandDef = {
             await fetchStatus();
             const info = await fetchAccount(from);
             const meta = await fetchContract(contract);
-            if (!(Object.values(ContractLocation) as string[]).includes(meta.location)) {
-                printError(`Unknown contract location "${meta.location}" for contract ${contract}`);
-                return;
-            }
-            if (new Decimal(info.balance).lt(SBRIT_FEE_AMOUNT)) {
+            // A multisig call carries amount 0: the balance has to cover the fee alone
+            if (!balanceCovers(info.balance, '0')) {
                 printError(`Balance ${info.balance} ${AssetId.SBRIT} of ${from} is below the fee of ${SBRIT_FEE_AMOUNT} ${AssetId.SBRIT}`);
                 return;
             }
@@ -206,7 +202,7 @@ export const multisigRequestCmd: CommandDef = {
                 }
             }
 
-            const unsignedTx = buildContractCallTx({ from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount: '0', sequence: info.sequence + 1 });
+            const unsignedTx = buildContractCallTx({ from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location, amount: '0', sequence: info.sequence + 1 });
             const [signature] = await getTxSignatures(unsignedTx, [signer]);
             const answer = await createMultisigRequest(unsignedTx, signature);
 

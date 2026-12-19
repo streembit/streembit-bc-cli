@@ -15,15 +15,14 @@
 
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
-import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, encodePublicKey, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT } from 'streembit-bc-sdk';
+import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, encodePublicKey, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT, addAmounts, negateAmount, formatAmount, amountWithFee, balanceCovers, isHashId, PASSWORD_REQUIREMENTS } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, fetchMintInfo, submitWithSequenceRetry, requestFaucet, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, fetchMintInfo, submitWithSequenceRetry, requestFaucet, walletHistoryEntries, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
 import type { WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
-import { AssetId, SBRIT_FEE_AMOUNT, ContractLocation, NSkey, ErrorCode } from 'streembit-bc-types';
+import { AssetId, SBRIT_FEE_AMOUNT, NSkey, ErrorCode } from 'streembit-bc-types';
 import type { Transaction, TxSignParam, TransactionSubmission } from 'streembit-bc-types';
 import { existsSync, statSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import Decimal from 'decimal.js';
 import { parseArgs } from '../cli/args';
 import { hasTerminal, hasScreen, promptText, promptPassword, promptPasswordWithRequirements, promptConfirm } from '../cli/input';
 import { printLine, printNote, printError, toErrorMessage } from '../cli/output';
@@ -219,11 +218,10 @@ export const walletRestoreCmd: CommandDef = {
             }
 
             printLine('\nPassword requirements:');
-            printLine('  - Minimum 12 characters');
-            printLine('  - At least one lowercase letter (a-z)');
-            printLine('  - At least one uppercase letter (A-Z)');
-            printLine('  - At least one number (0-9)');
-            printLine('  - At least one special character (!@#$%^&*() etc.)\n');
+            for (const requirement of PASSWORD_REQUIREMENTS) {
+                printLine(`  - ${requirement}`);
+            }
+            printLine('');
 
             let password: string = '';
             let passwordValid = false;
@@ -314,13 +312,13 @@ export const walletBalanceCmd: CommandDef = {
                 return;
             }
 
-            const accounts = new Map<number, Decimal>();
+            const accounts = new Map<number, string>();
             for (const entry of aggregate.addresses) {
-                accounts.set(entry.accountIndex, (accounts.get(entry.accountIndex) ?? new Decimal(0)).plus(entry.balances.get(AssetId.SBRIT) ?? '0'));
+                accounts.set(entry.accountIndex, addAmounts(accounts.get(entry.accountIndex) ?? '0', entry.balances.get(AssetId.SBRIT) ?? '0'));
             }
             printLine('');
             for (const [accountIndex, balance] of accounts) {
-                printLine(`${`Account ${accountIndex}:`.padEnd(12)} ${balance.toString()} ${AssetId.SBRIT}`);
+                printLine(`${`Account ${accountIndex}:`.padEnd(12)} ${balance} ${AssetId.SBRIT}`);
             }
             printLine(`${'Total:'.padEnd(12)} ${aggregate.totals.get(AssetId.SBRIT) ?? '0'} ${AssetId.SBRIT}`);
 
@@ -524,9 +522,8 @@ export const sendToAddressCmd: CommandDef = {
             // The status is read as the check that the mirror serves the registered chain: the SDK refuses a mirror of another one
             await fetchStatus();
             const info = await fetchAccount(from);
-            const required = new Decimal(amount).plus(SBRIT_FEE_AMOUNT).toString();
-            if (new Decimal(info.balance).lt(required)) {
-                printError(`Balance ${info.balance} ${AssetId.SBRIT} is below the amount plus fee of ${required} ${AssetId.SBRIT}`);
+            if (!balanceCovers(info.balance, amount)) {
+                printError(`Balance ${info.balance} ${AssetId.SBRIT} is below the amount plus fee of ${amountWithFee(amount)} ${AssetId.SBRIT}`);
                 return;
             }
 
@@ -589,26 +586,20 @@ interface WalletTransactionEntry {
 
 /**
  * The entries of one transaction of the wallet's history: one per balance change the mirror reports for a wallet
- * address, as the chain's state diff recorded it. The sender's change holds the amount and the fee, so the fee is
- * taken out of the amount and shown beside it, as the Bitcoin CLI does; every other change is the amount itself.
- * The sign of the amount decides the category: negative is a send, positive a receive, and zero is a send only for
- * the sender's own change. A send names the destination, a receive the wallet address that received.
+ * address, as the SDK's walletHistoryEntries gives them: the amount without the fee, the fee the address paid, the
+ * category and the address to show, the destination of a send and the wallet address of a receive. Here they get
+ * the Bitcoin CLI's field names, the label, the amounts with eight decimals and the fee as a negative amount.
  * @param record One transaction of the mirror's answer, with its balance changes
  * @param labels The labels of the wallet's addresses, by address
  */
 function walletTransactionEntries(record: WalletTransactionRecord, labels: Map<string, string>): WalletTransactionEntry[] {
-    return record.balanceChanges.map(row => {
-        const sent = row.role === 'sent';
-        const fee = sent && record.fee && record.fee.asset === record.asset ? new Decimal(record.fee.amount) : null;
-        const amount = fee ? new Decimal(row.change).plus(fee) : new Decimal(row.change);
-        const send = amount.isZero() ? sent : amount.isNegative();
-        const address = send ? record.to : row.address;
+    return walletHistoryEntries(record).map(entry => {
         return {
-            address,
-            category: send ? 'send' : 'receive',
-            amount: amount.toFixed(AMOUNT_DECIMALS),
-            label: labels.get(address),
-            fee: fee ? fee.negated().toFixed(AMOUNT_DECIMALS) : undefined,
+            address: entry.otherParty,
+            category: entry.category,
+            amount: formatAmount(entry.amount),
+            label: labels.get(entry.otherParty),
+            fee: entry.fee ? formatAmount(negateAmount(entry.fee)) : undefined,
             blockheight: record.blockCount,
             blockindex: record.position,
             time: Math.floor(record.timestamp / 1000),
@@ -1081,9 +1072,6 @@ export const walletImportCmd: CommandDef = {
 // so that an exchange's scripts read them as they read bitcoin-cli. The wallet-* and getchaininfo commands above
 // stay beside them with the output for a person.
 
-/** SBRIT amounts are printed with eight decimals, as the Bitcoin CLI prints amounts */
-const AMOUNT_DECIMALS = 8;
-
 /**
  * getbalance: the wallet's total SBRIT, the sum over the tracked addresses, from the one address discovery of aggregateBalances
  */
@@ -1097,7 +1085,8 @@ export const getBalanceCmd: CommandDef = {
             if (!wallet) return;
 
             const aggregate = await wallet.aggregateBalances();
-            printLine(new Decimal(aggregate.totals.get(AssetId.SBRIT) ?? '0').toFixed(AMOUNT_DECIMALS));
+            // Eight decimals, as the Bitcoin CLI prints amounts
+            printLine(formatAmount(aggregate.totals.get(AssetId.SBRIT) ?? '0'));
         } catch (error) {
             printError(`getbalance failed: ${describeApiError(error)}`);
         }
@@ -1430,13 +1419,8 @@ export const contractCallSendCmd: CommandDef = {
             await fetchStatus();
             const info = await fetchAccount(from);
             const meta = await fetchContract(contract);
-            if (!(Object.values(ContractLocation) as string[]).includes(meta.location)) {
-                printError(`Unknown contract location "${meta.location}" for contract ${contract}`);
-                return;
-            }
-            const required = new Decimal(amount).plus(SBRIT_FEE_AMOUNT).toString();
-            if (new Decimal(info.balance).lt(required)) {
-                printError(`Balance ${info.balance} ${AssetId.SBRIT} is below the amount plus fee of ${required} ${AssetId.SBRIT}`);
+            if (!balanceCovers(info.balance, amount)) {
+                printError(`Balance ${info.balance} ${AssetId.SBRIT} is below the amount plus fee of ${amountWithFee(amount)} ${AssetId.SBRIT}`);
                 return;
             }
 
@@ -1465,7 +1449,7 @@ export const contractCallSendCmd: CommandDef = {
                 }
             }
 
-            const call: ContractCallParams = { from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location as ContractLocation, amount, sequence: info.sequence + 1 };
+            const call: ContractCallParams = { from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location, amount, sequence: info.sequence + 1 };
             const result = await submitWithSequenceRetry(call.sequence, sequence => signedSubmission(buildContractCallTx({ ...call, sequence }), senderKey));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);
@@ -1521,7 +1505,7 @@ export const getTransactionCmd: CommandDef = {
                 return;
             }
             const txid = positional[0].toLowerCase();
-            if (!/^[0-9a-f]{64}$/.test(txid)) {
+            if (!isHashId(txid)) {
                 printError('The transaction id must be 64 hexadecimal characters');
                 return;
             }
@@ -1531,7 +1515,7 @@ export const getTransactionCmd: CommandDef = {
                 printError(`Transaction ${txid} was not found on the read mirror: it is not in a block yet, or the mirror has not received its block yet`);
                 return;
             }
-            printLine(JSON.stringify({ txid: tx.txid, amount: new Decimal(tx.amount).toFixed(8), fee: tx.fee ? new Decimal(tx.fee.amount).negated().toFixed(AMOUNT_DECIMALS) : undefined, asset: tx.asset, blockheight: tx.blockCount, time: Math.floor(tx.timestamp / 1000), type: tx.type, from: tx.from, to: tx.to, method: tx.method }, null, 2));
+            printLine(JSON.stringify({ txid: tx.txid, amount: formatAmount(tx.amount), fee: tx.fee ? formatAmount(negateAmount(tx.fee.amount)) : undefined, asset: tx.asset, blockheight: tx.blockCount, time: Math.floor(tx.timestamp / 1000), type: tx.type, from: tx.from, to: tx.to, method: tx.method }, null, 2));
         } catch (error) {
             printError(`gettransaction failed: ${describeApiError(error)}`);
         }
@@ -1591,7 +1575,7 @@ export const getSignatureCmd: CommandDef = {
                 return;
             }
             const hash = positional[0].toLowerCase();
-            if (!/^[0-9a-f]{64}$/.test(hash)) {
+            if (!isHashId(hash)) {
                 printError('The signature hash must be 64 hexadecimal characters');
                 return;
             }
@@ -1626,7 +1610,7 @@ export const getTransactionSignaturesCmd: CommandDef = {
                 return;
             }
             const txid = positional[0].toLowerCase();
-            if (!/^[0-9a-f]{64}$/.test(txid)) {
+            if (!isHashId(txid)) {
                 printError('The transaction id must be 64 hexadecimal characters');
                 return;
             }

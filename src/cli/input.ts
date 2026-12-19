@@ -11,7 +11,7 @@
 import * as readline from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 
-import { validatePassword as validatePasswordComplexity } from 'streembit-bc-sdk';
+import { validatePassword as validatePasswordComplexity, PASSWORD_REQUIREMENTS } from 'streembit-bc-sdk';
 import { printError, toErrorMessage, EXIT_INTERRUPTED } from './output';
 import { askShell } from './shell';
 
@@ -274,11 +274,10 @@ export async function promptPassword(prompt: string = 'Enter password: ', valida
 export async function promptPasswordWithRequirements(confirmPrompt: string = 'Confirm password: '): Promise<string> {
     // Show password requirements
     console.log('\nPassword requirements:');
-    console.log('  - Minimum 12 characters');
-    console.log('  - At least one lowercase letter (a-z)');
-    console.log('  - At least one uppercase letter (A-Z)');
-    console.log('  - At least one number (0-9)');
-    console.log('  - At least one special character (!@#$%^&*() etc.)\n');
+    for (const requirement of PASSWORD_REQUIREMENTS) {
+        console.log(`  - ${requirement}`);
+    }
+    console.log('');
 
     let password: string;
     let passwordConfirmed = false;
