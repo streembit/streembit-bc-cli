@@ -14,13 +14,13 @@
  */
 
 import { configureNetwork, configuredNetwork, configuredChainId } from 'streembit-bc-sdk';
-import { configureApi, configureReadApi, fetchStatus } from 'streembit-bc-sdk/api';
+import { configureApi, configureReadApi, fetchStatus, describeApiError } from 'streembit-bc-sdk/api';
 import { NodeUrl, ReadUrl, DataDir, Network, ChainId } from './config';
 import { registerCommand, runCommand, startRepl } from './cli/shell';
 import { printLine, printedErrors, EXIT_INTERRUPTED } from './cli/output';
 import { helpCommand } from './commands/help';
 import { exitCommand } from './commands/exit';
-import { walletCommands, describeApiError } from './commands/wallet';
+import { walletCommands } from './commands/wallet';
 import { multisigCommands } from './commands/multisig';
 
 /** Asks the mirror for its status and returns the line that describes the mirror; a mirror that is unreachable or serves another chain is described, not thrown */

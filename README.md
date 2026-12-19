@@ -159,7 +159,7 @@ means the same thing in both.
 | Command | What it does |
 |---|---|
 | `getcontract <contract_address\|contract_name>` | `cid`, `codehash`, `sandboxhash`, `location` of the contract's active version; `cid` is the contract's address. The contract is given by its address or by its name, for example `validator_v1`, `accountable_node_v1` or `governance_v1` |
-| `contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <secret>] [--data <json\|file>] [--amount <n>] [--yes]` | review, confirm, sign and submit a contract call, from a wallet address or signed with a private key; see Signing a contract call with a node key below |
+| `contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <secret>] [--data <json\|file>] [--yes]` | review, confirm, sign and submit a contract call, from a wallet address or signed with a private key; see Signing a contract call with a node key below. A contract call takes no amount: a contract moves value through the parameters in `--data`, and the sender pays the fee |
 
 `getnode` and `getvalidator` read the records from the mirror's cell route, `/api/v1/cell`, and need a mirror
 that serves the cells under `acnode/` and `validator/`. `getcontract <contract_name>` reads the contract's

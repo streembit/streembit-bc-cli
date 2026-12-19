@@ -21,14 +21,14 @@
  */
 
 import { CommandDef, shellRunning } from '../cli/shell';
-import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes, configuredNetwork, configuredChainId, balanceCovers, isHashId } from 'streembit-bc-sdk';
-import { fetchStatus, fetchAccount, fetchContract, createMultisigRequest, fetchMultisigRequests, fetchMultisigRequest, sendMultisigSignature, submitMultisigRequest } from 'streembit-bc-sdk/api';
+import { validateAddress, isContractAddress, buildContractCallTx, getTxSignatures, pendingTxId, createUserAddress, encodePublicKey, samePublicKey, decodeDeterministicJSON, hexToBytes, configuredNetwork, configuredChainId, balanceCovers, feeShortfallText, isHashId } from 'streembit-bc-sdk';
+import { describeApiError, fetchStatus, fetchAccount, fetchContract, createMultisigRequest, fetchMultisigRequests, fetchMultisigRequest, sendMultisigSignature, submitMultisigRequest } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT } from 'streembit-bc-types';
 import type { PendingMultisigTx, PendingMultisigStatus, MultisigSubmission, SignerPublicKey, TxSignParam } from 'streembit-bc-types';
 import { parseArgs } from '../cli/args';
 import { hasTerminal, promptConfirm } from '../cli/input';
 import { printLine, printNote, printError } from '../cli/output';
-import { openWallet, describeApiError, readCallData, secretKeyPair } from './wallet';
+import { openWallet, readCallData, secretKeyPair } from './wallet';
 
 const KEY_OPTIONS = '[--from <address> | --key-env <NAME>]';
 const MULTISIG_STATUSES: readonly string[] = ['pending', 'submitted', 'expired', 'stale'] satisfies PendingMultisigStatus[];
@@ -174,9 +174,9 @@ export const multisigRequestCmd: CommandDef = {
             await fetchStatus();
             const info = await fetchAccount(from);
             const meta = await fetchContract(contract);
-            // A multisig call carries amount 0: the balance has to cover the fee alone
+            // A contract call moves no amount: the balance has to cover the fee alone
             if (!balanceCovers(info.balance, '0')) {
-                printError(`Balance ${info.balance} ${AssetId.SBRIT} of ${from} is below the fee of ${SBRIT_FEE_AMOUNT} ${AssetId.SBRIT}`);
+                printError(feeShortfallText(info.balance));
                 return;
             }
 
@@ -202,7 +202,7 @@ export const multisigRequestCmd: CommandDef = {
                 }
             }
 
-            const unsignedTx = buildContractCallTx({ from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location, amount: '0', sequence: info.sequence + 1 });
+            const unsignedTx = buildContractCallTx({ from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location, sequence: info.sequence + 1 });
             const [signature] = await getTxSignatures(unsignedTx, [signer]);
             const answer = await createMultisigRequest(unsignedTx, signature);
 

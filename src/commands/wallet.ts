@@ -15,9 +15,9 @@
 
 import { CommandDef } from '../cli/shell';
 import { HDWallet } from '../wallet';
-import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, encodePublicKey, configuredNetwork, configuredChainId, ADDRESS_GAP_LIMIT, addAmounts, negateAmount, formatAmount, amountWithFee, balanceCovers, isHashId, PASSWORD_REQUIREMENTS } from 'streembit-bc-sdk';
+import { validatePassword, validateMnemonic, validateAddress, isContractAddress, validateAmount, buildTransferTx, buildContractCallTx, signTransaction, keyPairOf, decodeSecret, decodePublicKey, createUserAddress, encodePublicKey, configuredNetwork, configuredChainId, addAmounts, negateAmount, formatAmount, balanceCovers, balanceShortfallText, feeShortfallText, isHashId, PASSWORD_REQUIREMENTS } from 'streembit-bc-sdk';
 import type { TransferParams, ContractCallParams } from 'streembit-bc-sdk';
-import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, fetchMintInfo, submitWithSequenceRetry, requestFaucet, walletHistoryEntries, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
+import { apiBaseUrl, readApiBaseUrl, fetchStatus, fetchAccount, fetchWalletTransactions, fetchTransaction, fetchPublicKey, fetchSignature, fetchTransactionSignatures, fetchContract, fetchCell, fetchMintInfo, submitWithSequenceRetry, requestFaucet, walletHistoryEntries, describeApiError, describeWalletRule, ApiError, WalletRuleError } from 'streembit-bc-sdk/api';
 import type { WalletTransactionRecord, DiscoveredAddress } from 'streembit-bc-sdk/api';
 import { AssetId, SBRIT_FEE_AMOUNT, NSkey, ErrorCode } from 'streembit-bc-types';
 import type { Transaction, TxSignParam, TransactionSubmission } from 'streembit-bc-types';
@@ -26,14 +26,6 @@ import { resolve } from 'node:path';
 import { parseArgs } from '../cli/args';
 import { hasTerminal, hasScreen, promptText, promptPassword, promptPasswordWithRequirements, promptConfirm } from '../cli/input';
 import { printLine, printNote, printError, toErrorMessage } from '../cli/output';
-
-/** The error answer of the mirror or the node as the user should read it: the message, with the code for reference. */
-export function describeApiError(error: unknown): string {
-    if (error instanceof ApiError) {
-        return error.code ? `${error.message} [${error.code}]` : error.message;
-    }
-    return toErrorMessage(error);
-}
 
 /**
  * The wallet password: WALLET_PASSWORD when it is set, so that a script or a service runs without a prompt,
@@ -52,18 +44,13 @@ async function walletPassword(): Promise<string> {
 
 /**
  * What a command could not do with an account or an address of the wallet, as the user should read it. A refusal
- * by a rule of the wallet (the SDK's WalletRuleError) is said in plain words with what lifts it; nothing was
- * changed. Anything else is a read that failed, or another error, and is shown as it came.
+ * by a rule of the wallet (the SDK's WalletRuleError) is said in the plain words of the SDK's describeWalletRule,
+ * with what lifts it; nothing was changed. Anything else is a read that failed, or another error, and is shown as
+ * the SDK's describeApiError gives it.
  */
 function describeWalletError(error: unknown): string {
     if (error instanceof WalletRuleError) {
-        if (error.reason === 'address-gap') {
-            return `refused: Account ${error.accountIndex} already has ${ADDRESS_GAP_LIMIT} addresses that wait for a payment. A new address can be made after one of them has been paid. No address was made.`;
-        }
-        if (error.reason === 'account-not-used') {
-            return `refused: Account ${error.accountIndex}, the latest account, has not received a payment yet. A new account can be added after it has. No account was added.`;
-        }
-        return `refused: ${error.message}. Nothing was changed.`;
+        return `refused: ${describeWalletRule(error)}`;
     }
     return `failed: ${describeApiError(error)}`;
 }
@@ -523,7 +510,7 @@ export const sendToAddressCmd: CommandDef = {
             await fetchStatus();
             const info = await fetchAccount(from);
             if (!balanceCovers(info.balance, amount)) {
-                printError(`Balance ${info.balance} ${AssetId.SBRIT} is below the amount plus fee of ${amountWithFee(amount)} ${AssetId.SBRIT}`);
+                printError(balanceShortfallText(info.balance, amount));
                 return;
             }
 
@@ -1335,14 +1322,15 @@ function privateKeySender(privateKey: string): { keyPair: TxSignParam; address: 
 /**
  * Call a contract method from a wallet address: the call is built and signed here with the SDK and submitted to
  * the Accountable Node. The balance, the sequence and the contract's hashes are read from the
- * mirror. --data is a JSON object or a file that holds one; a method without
- * parameters needs none. The sender is account 0, address 0 unless --from names another wallet address.
+ * mirror. A contract call takes no amount and no asset: the SDK writes amount 0 and SBRIT into the transaction, a
+ * contract moves value through its parameters, and the sender pays the fee alone. --data is a JSON object or a
+ * file that holds one; a method without parameters needs none. The sender is account 0, address 0 unless --from names another wallet address.
  * With --private-key the call is signed with the key of that secret string instead, a key that is in no wallet, such as the registered
  * key of a node: the sender is the key's address, the wallet file is not opened and no password is asked; --from,
  * when given as well, must be that address.
  * The review, the confirmation, --yes and the retry on a refused sequence are those of sendtoaddress.
  */
-const CALL_USAGE = 'contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <secret>] [--data <json|file>] [--amount <n>] [--yes]';
+const CALL_USAGE = 'contract-call-send --contract <address> --method <name> [--from <address>] [--private-key <secret>] [--data <json|file>] [--yes]';
 
 export const contractCallSendCmd: CommandDef = {
     name: 'contract-call-send',
@@ -1355,8 +1343,6 @@ export const contractCallSendCmd: CommandDef = {
             const contract = options.get('contract') ?? options.get('to');
             const method = options.get('method');
             let from = options.get('from');
-            const amount = options.get('amount') ?? '0';
-            const asset = (options.get('asset') ?? AssetId.SBRIT).toUpperCase();
             const dataInput = options.get('data');
             const privateKey = options.get('private-key');
 
@@ -1371,14 +1357,6 @@ export const contractCallSendCmd: CommandDef = {
             }
             if (from !== undefined && !validateAddress(from)) {
                 printError(`Invalid from address: ${from}`);
-                return;
-            }
-            if (asset !== AssetId.SBRIT) {
-                printError(`Asset must be ${AssetId.SBRIT}`);
-                return;
-            }
-            if (!/^0(\.0{1,8})?$/.test(amount) && !validateAmount(amount)) {
-                printError('Amount must be zero or a positive number with up to 8 decimal places');
                 return;
             }
 
@@ -1419,8 +1397,9 @@ export const contractCallSendCmd: CommandDef = {
             await fetchStatus();
             const info = await fetchAccount(from);
             const meta = await fetchContract(contract);
-            if (!balanceCovers(info.balance, amount)) {
-                printError(`Balance ${info.balance} ${AssetId.SBRIT} is below the amount plus fee of ${amountWithFee(amount)} ${AssetId.SBRIT}`);
+            // A contract call moves no amount: the balance has to cover the fee alone
+            if (!balanceCovers(info.balance, '0')) {
+                printError(feeShortfallText(info.balance));
                 return;
             }
 
@@ -1434,7 +1413,6 @@ export const contractCallSendCmd: CommandDef = {
                 printLine(`Contract: ${contract}`);
                 printLine(`Method:   ${method}`);
                 printLine(`Data:     ${data === undefined ? '(none)' : JSON.stringify(data)}`);
-                printLine(`Amount:   ${amount} ${AssetId.SBRIT}`);
                 printLine(`Fee:      ${SBRIT_FEE_AMOUNT} ${AssetId.SBRIT}`);
                 printLine(`Sequence: ${info.sequence + 1}`);
                 printLine(`Network:  ${configuredNetwork()}, chain ${configuredChainId()}`);
@@ -1449,7 +1427,7 @@ export const contractCallSendCmd: CommandDef = {
                 }
             }
 
-            const call: ContractCallParams = { from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location, amount, sequence: info.sequence + 1 };
+            const call: ContractCallParams = { from, to: contract, method, data, codeHash: meta.codeHash, sandboxHash: meta.sandboxHash, location: meta.location, sequence: info.sequence + 1 };
             const result = await submitWithSequenceRetry(call.sequence, sequence => signedSubmission(buildContractCallTx({ ...call, sequence }), senderKey));
             if (result.resubmitted) {
                 printNote(`The read mirror was behind the node: sent again with sequence ${result.sequence}`);

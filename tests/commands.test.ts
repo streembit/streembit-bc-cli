@@ -912,13 +912,15 @@ describe('Wallet commands', () => {
         await getContractCmd.handler([ADDRESS0]);
         assert.match(errors.join('\n'), /Invalid contract address/);
         reset();
+        // A contract call takes no amount: an --amount that is given is not read, as any option a command does not have, and the call carries amount 0
         await contractCallSendCmd.handler(['--contract', CONTRACT, '--method', 'register', '--data', '{"name":"alice"}', '--amount', '1.5', '--yes']);
         assert.equal(output(), SUBMITTED_TXID);
         assert.deepEqual(nodeRequests, ['POST /api/v1/transactions', 'POST /api/v1/transactions']);
         assert.equal(submitted[0].type, 'contract_call');
         assert.equal(submitted[0].to, CONTRACT);
         assert.equal(submitted[0].method, 'register');
-        assert.equal(submitted[0].amount, '1.5');
+        assert.equal(submitted[0].amount, '0');
+        assert.equal(submitted[0].asset, 'SBRIT');
         assert.equal(submitted[0].data, Buffer.from('{"name":"alice"}', 'utf8').toString('hex'));
         assert.equal(submitted[0].sequence, 3);
         reset();
@@ -937,8 +939,14 @@ describe('Wallet commands', () => {
         await contractCallSendCmd.handler(['--contract', CONTRACT, '--yes']);
         assert.match(errors.join('\n'), /Usage: contract-call-send/);
         reset();
-        await contractCallSendCmd.handler(['--contract', CONTRACT, '--method', 'ping', '--amount', '5', '--yes']);
-        assert.match(errors.join('\n'), /below the amount plus fee of 5.01 SBRIT/);
+        // The sender pays the fee alone: a balance below it is refused before anything is signed
+        mirrorAccounts.set(ADDRESS0, { balance: '0.00999999', sequence: 1 });
+        try {
+            await contractCallSendCmd.handler(['--contract', CONTRACT, '--method', 'ping', '--yes']);
+        } finally {
+            mirrorAccounts.delete(ADDRESS0);
+        }
+        assert.equal(errors[0], 'Error: Balance 0.00999999 SBRIT is below the fee of 0.01 SBRIT');
         assert.equal(submitted.length, 0);
         reset();
         await contractCallSendCmd.handler(['--contract', CONTRACT, '--method', 'ping']);
