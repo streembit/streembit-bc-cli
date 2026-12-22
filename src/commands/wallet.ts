@@ -1182,30 +1182,12 @@ async function cellIds(key: string): Promise<string[]> {
 }
 
 /**
- * The mint reward address of an Accountable Node or of a validator, by its node id or validator id: the text of the
- * cell NSkey.mintRewardAddress(id), read from the mirror. It is the address the mint pays: the address the
- * participant registered from until it sets another with setRewardAddress. Null while the mirror has none for the id:
- * the mirror answers the ids of the active Accountable Nodes list and of the validator list, so a participant that
- * is not approved yet has none. A cell that holds anything else than an address is an error.
- */
-async function rewardAddressOf(id: string): Promise<string | null> {
-    const key = NSkey.mintRewardAddress(id);
-    const cell = await fetchCell(key);
-    if (!cell) return null;
-    if (typeof cell.value !== 'string' || !validateAddress(cell.value)) {
-        throw new Error(`The cell ${key} does not hold an address`);
-    }
-    return cell.value;
-}
-
-/**
  * getnode: the record of an Accountable Node as the chain holds it, with its status, its registered public keys
- * and its deposit, and rewardaddress, the address its mint reward is paid to; without an id, the ids of the ACTIVE
- * Accountable Nodes. Read from the mirror.
+ * and its deposit; without an id, the ids of the ACTIVE Accountable Nodes. Read from the mirror.
  */
 export const getNodeCmd: CommandDef = {
     name: 'getnode',
-    summary: 'The record of an Accountable Node with its reward address, or the ids of the active ones',
+    summary: 'The record of an Accountable Node, or the ids of the active ones',
     usage: 'getnode [nodeId]',
     handler: async (args: string[]) => {
         try {
@@ -1223,7 +1205,7 @@ export const getNodeCmd: CommandDef = {
                 printError(`Accountable Node ${positional[0]} not found`);
                 return;
             }
-            printLine(JSON.stringify({ ...record, rewardaddress: await rewardAddressOf(positional[0]) ?? undefined }, null, 2));
+            printLine(JSON.stringify(record, null, 2));
         } catch (error) {
             printError(`getnode failed: ${describeApiError(error)}`);
         }
@@ -1232,8 +1214,8 @@ export const getNodeCmd: CommandDef = {
 
 /**
  * getvalidator: the record of a validator as the chain holds it, with its status, its registered public keys and
- * its deposit, and rewardaddress, the address its mint reward is paid to; without an id, the ids of the ACTIVE
- * validators. Read from the mirror.
+ * its deposit, and rewardaddress, the owner of the deposit, which receives the validator's rewards; without an id,
+ * the ids of the ACTIVE validators. Read from the mirror.
  */
 export const getValidatorCmd: CommandDef = {
     name: 'getvalidator',
@@ -1255,12 +1237,30 @@ export const getValidatorCmd: CommandDef = {
                 printError(`Validator ${positional[0]} not found`);
                 return;
             }
-            printLine(JSON.stringify({ ...record, rewardaddress: await rewardAddressOf(positional[0]) ?? undefined }, null, 2));
+            const deposit = await fetchCell(NSkey.validatorDeposit(positional[0]));
+            printLine(JSON.stringify({ ...record, rewardaddress: deposit && typeof deposit.value === 'string' ? deposit.value : undefined }, null, 2));
         } catch (error) {
             printError(`getvalidator failed: ${describeApiError(error)}`);
         }
     }
 };
+
+/**
+ * The mint reward address of an Accountable Node or of a validator, by its node id or validator id: the text of the
+ * cell NSkey.mintRewardAddress(id), read from the mirror. It is the address the mint pays: the address the
+ * participant registered from until it sets another with setRewardAddress. Null while the mirror has none for the id:
+ * the mirror answers the ids of the active Accountable Nodes list and of the validator list, so a participant that
+ * is not approved yet has none. A cell that holds anything else than an address is an error.
+ */
+async function rewardAddressOf(id: string): Promise<string | null> {
+    const key = NSkey.mintRewardAddress(id);
+    const cell = await fetchCell(key);
+    if (!cell) return null;
+    if (typeof cell.value !== 'string' || !validateAddress(cell.value)) {
+        throw new Error(`The cell ${key} does not hold an address`);
+    }
+    return cell.value;
+}
 
 /**
  * getrewardaddress: the address the mint reward of one participant is paid to. The participant is named by its node

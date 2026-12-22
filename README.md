@@ -149,8 +149,8 @@ means the same thing in both.
 | `wallet-export <file>` | the same as `backupwallet` |
 | `wallet-import <backup file>` | install a backup as the wallet; it keeps the backup's password |
 | `getchaininfo` | the chain, the read mirror and the node the wallet is connected to |
-| `getnode [nodeId]` | the record of an Accountable Node as JSON: `nodeId`, `status`, `publicKeys`, `deposit` and the rest, and `rewardaddress`, the address its mint reward is paid to; without an id, the ids of the active Accountable Nodes |
-| `getvalidator [validatorId]` | the record of a validator as JSON: `vid`, `status`, `publicKeys`, `deposit`, `joinedAt`, and `rewardaddress`, the address its mint reward is paid to; without an id, the ids of the active validators |
+| `getnode [nodeId]` | the record of an Accountable Node as JSON: `nodeId`, `status`, `publicKeys`, `deposit` and the rest; without an id, the ids of the active Accountable Nodes |
+| `getvalidator [validatorId]` | the record of a validator as JSON: `vid`, `status`, `publicKeys`, `deposit`, `joinedAt`, and `rewardaddress`, the owner of the deposit; without an id, the ids of the active validators |
 | `getrewardaddress <nodeId\|validatorId>` | the address the mint reward of that Accountable Node or validator is paid to, printed alone; it can be passed to `addressbalance` |
 | `getgovernance` | the governance rules of the chain as JSON: the requirements of an Accountable Node and of a validator, with `publishedBy` and `publishedAt` |
 | `getmintrules [version]` | the mint rules as JSON: `amountPerInterval`, `intervalMilliSeconds`, `accountableNodeShare`, `validatorShare` and the rest; without a version, the rules in force, and with one, the rules of that version |
@@ -171,11 +171,10 @@ and `getmintrules` read the rules from the same route and need a mirror that ser
 `governance/`. `mintinfo` reads the mirror's mint route, `/api/v1/mint`.
 
 The reward address is the address the mint pays a participant at: the address it registered from, until it sets
-another with the contract method `setRewardAddress`. `getrewardaddress`, `getnode <nodeId>` and
-`getvalidator <validatorId>` read it from the same cell route, each with one request that names the id, and need a
-mirror that serves the key `mint/reward_address/<id>`: on a mirror that does not, the three commands end with the
-mirror's refusal. A participant that is registered but not approved yet has no reward address: `getrewardaddress`
-ends with an error for its id, and `getnode` and `getvalidator` print its record without `rewardaddress`.
+another with the contract method `setRewardAddress`. `getrewardaddress` reads it from the same cell route, with one
+request that names the id, and needs a mirror that serves the key `mint/reward_address/<id>`: on a mirror that does
+not, the command ends with the mirror's refusal. A participant that is registered but not approved yet has no
+reward address: the command ends with an error for its id.
 
 The contract metadata is read from the mirror, as every read: `getcontract` and `contract-call-send` need a
 mirror that serves `/api/v1/contracts/:cid`. `contract-call-send --contract` takes an address only: for a

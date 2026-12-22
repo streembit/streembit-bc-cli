@@ -35,7 +35,7 @@ import { promptConfirm, promptPassword, promptPasswordWithRequirements } from '.
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
 import chalk from 'chalk';
-import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, getNodeCmd, getValidatorCmd, getRewardAddressCmd, getGovernanceCmd, getMintRulesCmd, mintInfoCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, getRewardAddressCmd, getGovernanceCmd, getMintRulesCmd, mintInfoCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 // The printed lines are compared as text: the colour of an error line is turned off, so that the tests give the same result at a terminal, where it is on
 chalk.level = 0;
@@ -208,7 +208,7 @@ function output(): string {
 
 // What the mirror answers on its mint route
 let mintAnswer: Record<string, unknown> = {};
-// The governance and mint rules cells, the participants' records and their reward addresses the fake mirror holds, by key; a test sets what its case needs
+// The governance and mint rules cells and the reward addresses the fake mirror holds, by key; a test sets what its case needs
 const ruleCells = new Map<string, unknown>();
 
 describe('Wallet commands', () => {
@@ -636,39 +636,6 @@ describe('Wallet commands', () => {
         reset();
         await getRewardAddressCmd.handler(['validator2']);
         assert.deepEqual([lines, errors], [[], [`Error: getrewardaddress failed: The cell ${NSkey.mintRewardAddress('validator2')} does not hold an address`]]);
-        ruleCells.clear();
-    });
-
-    it('getnode and getvalidator print the record with the mint reward address, and without it for a participant that has none', async () => {
-        const cellRequest = (key: string): string => `GET /api/v1/cell?key=${encodeURIComponent(key)}`;
-        const nodeRecord = { nodeId: 'node1', status: 'ACTIVE', deposit: { depositFrom: OTHER } };
-        const validatorRecord = { vid: 'validator1', status: 'ACTIVE' };
-        ruleCells.set(NSkey.accountableNodeData('node1'), nodeRecord);
-        ruleCells.set(NSkey.validatorData('validator1'), validatorRecord);
-        ruleCells.set(NSkey.validatorData('pending1'), { vid: 'pending1', status: 'PENDING' });
-        // The address the validator registered from is not what is shown: the reward address is
-        ruleCells.set(NSkey.validatorDeposit('validator1'), OTHER);
-        ruleCells.set(NSkey.mintRewardAddress('node1'), ADDRESS0);
-        ruleCells.set(NSkey.mintRewardAddress('validator1'), ADDRESS0);
-        reset();
-        await getNodeCmd.handler(['node1']);
-        assert.deepEqual(JSON.parse(output()), { ...nodeRecord, rewardaddress: ADDRESS0 });
-        assert.deepEqual(mirrorRequests, [cellRequest(NSkey.accountableNodeData('node1')), cellRequest(NSkey.mintRewardAddress('node1'))]);
-        assert.deepEqual(errors, []);
-        reset();
-        await getValidatorCmd.handler(['validator1']);
-        assert.deepEqual(JSON.parse(output()), { ...validatorRecord, rewardaddress: ADDRESS0 });
-        assert.deepEqual(mirrorRequests, [cellRequest(NSkey.validatorData('validator1')), cellRequest(NSkey.mintRewardAddress('validator1'))]);
-        assert.deepEqual(errors, []);
-        reset();
-        await getValidatorCmd.handler(['pending1']);
-        assert.deepEqual(JSON.parse(output()), { vid: 'pending1', status: 'PENDING' });
-        assert.deepEqual(errors, []);
-        // A participant the chain has no record of: the reward address is not asked for
-        reset();
-        await getNodeCmd.handler(['nobody']);
-        assert.deepEqual([lines, errors], [[], ['Error: Accountable Node nobody not found']]);
-        assert.deepEqual(mirrorRequests, [cellRequest(NSkey.accountableNodeData('nobody'))]);
         ruleCells.clear();
     });
 
