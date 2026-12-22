@@ -1246,6 +1246,73 @@ export const getValidatorCmd: CommandDef = {
 };
 
 /**
+ * getgovernance: the governance rules as the chain holds them, the requirements of an Accountable Node and of a
+ * validator with who published them and when. Read from the mirror.
+ */
+export const getGovernanceCmd: CommandDef = {
+    name: 'getgovernance',
+    summary: 'The governance rules of the chain as JSON',
+    usage: 'getgovernance',
+    handler: async (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length !== 0) {
+                printError('Usage: getgovernance');
+                return;
+            }
+            const record = await cellRecord(NSkey.governanceRules());
+            if (!record) {
+                printError('The governance rules were not found');
+                return;
+            }
+            printLine(JSON.stringify(record, null, 2));
+        } catch (error) {
+            printError(`getgovernance failed: ${describeApiError(error)}`);
+        }
+    }
+};
+
+/**
+ * getmintrules: the mint rules as the chain holds them, the amount scheduled per slot, the length of a slot and the
+ * shares of an Accountable Node and of a validator. Without a version, the rules in force: the version the chain
+ * names as current. With a version, the rules of that version. Read from the mirror.
+ */
+export const getMintRulesCmd: CommandDef = {
+    name: 'getmintrules',
+    summary: 'The mint rules in force, or those of a version, as JSON',
+    usage: 'getmintrules [version]',
+    handler: async (args: string[]) => {
+        try {
+            const { positional } = parseArgs(args);
+            if (positional.length > 1 || (positional.length === 1 && !/^[1-9]\d*$/.test(positional[0]))) {
+                printError('Usage: getmintrules [version]');
+                return;
+            }
+            let version = positional[0];
+            if (version === undefined) {
+                const current = await fetchCell(NSkey.governanceCurrentMintRules());
+                if (!current) {
+                    printError('The chain has no mint rules yet');
+                    return;
+                }
+                version = String(current.value);
+                if (!/^[1-9]\d*$/.test(version)) {
+                    throw new Error(`The cell ${NSkey.governanceCurrentMintRules()} does not hold a version number`);
+                }
+            }
+            const record = await cellRecord(NSkey.governanceMintRules(Number(version)));
+            if (!record) {
+                printError(`Mint rules version ${version} not found`);
+                return;
+            }
+            printLine(JSON.stringify(record, null, 2));
+        } catch (error) {
+            printError(`getmintrules failed: ${describeApiError(error)}`);
+        }
+    }
+};
+
+/**
  * mintinfo: the SBRIT minted so far, the time of the latest mint and of the next one, as the mirror answers them.
  * Each time is a date-time in ISO 8601, UTC. nextminttime is the scheduled end of the mint slot that is running; the
  * mint follows when the Accountable Node submits it. intervalms is the length of a mint slot. Read from the mirror.
@@ -1777,6 +1844,8 @@ export const walletCommands: CommandDef[] = [
     getContractCmd,
     getNodeCmd,
     getValidatorCmd,
+    getGovernanceCmd,
+    getMintRulesCmd,
     mintInfoCmd,
     contractCallSendCmd,
     getBlockchainInfoCmd,

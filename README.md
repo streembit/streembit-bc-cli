@@ -151,6 +151,8 @@ means the same thing in both.
 | `getchaininfo` | the chain, the read mirror and the node the wallet is connected to |
 | `getnode [nodeId]` | the record of an Accountable Node as JSON: `nodeId`, `status`, `publicKeys`, `deposit` and the rest; without an id, the ids of the active Accountable Nodes |
 | `getvalidator [validatorId]` | the record of a validator as JSON: `vid`, `status`, `publicKeys`, `deposit`, `joinedAt`, and `rewardaddress`, the owner of the deposit; without an id, the ids of the active validators |
+| `getgovernance` | the governance rules of the chain as JSON: the requirements of an Accountable Node and of a validator, with `publishedBy` and `publishedAt` |
+| `getmintrules [version]` | the mint rules as JSON: `amountPerInterval`, `intervalMilliSeconds`, `accountableNodeShare`, `validatorShare` and the rest; without a version, the rules in force, and with one, the rules of that version |
 | `mintinfo` | the SBRIT minted so far and the mint times as JSON: `totalminted`, `maxsupply`, `lastminttime`, `nextminttime`, `intervalms` and `height`. Each time is a date-time in UTC; `nextminttime` is the scheduled end of the mint slot that is running, and `intervalms` is the length of a slot in milliseconds |
 | `help`, `exit` | the shell |
 
@@ -163,8 +165,9 @@ means the same thing in both.
 
 `getnode` and `getvalidator` read the records from the mirror's cell route, `/api/v1/cell`, and need a mirror
 that serves the cells under `acnode/` and `validator/`. `getcontract <contract_name>` reads the contract's
-address from the same route and needs a mirror that serves the cells under `contract/name/`. `mintinfo` reads
-the mirror's mint route, `/api/v1/mint`.
+address from the same route and needs a mirror that serves the cells under `contract/name/`. `getgovernance`
+and `getmintrules` read the rules from the same route and need a mirror that serves the cells under
+`governance/`. `mintinfo` reads the mirror's mint route, `/api/v1/mint`.
 
 The contract metadata is read from the mirror, as every read: `getcontract` and `contract-call-send` need a
 mirror that serves `/api/v1/contracts/:cid`. `contract-call-send --contract` takes an address only: for a

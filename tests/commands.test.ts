@@ -35,7 +35,7 @@ import { promptConfirm, promptPassword, promptPasswordWithRequirements } from '.
 import { parseArgs } from '../src/cli/args';
 import { printedErrors } from '../src/cli/output';
 import chalk from 'chalk';
-import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, mintInfoCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
+import { walletCreateCmd, walletRestoreCmd, walletMnemonicCmd, walletImportCmd, walletPassphraseChangeCmd, walletAddressesCmd, walletNewAddressCmd, walletAddAccountCmd, walletDiscoverCmd, faucetCmd, addressBalanceCmd, getBlockCountCmd, getChainInfoCmd, walletTransactionsCmd, listTransactionsCmd, sendToAddressCmd, walletBalanceCmd, getBestBlockHashCmd, getBlockchainInfoCmd, getBalanceCmd, getNewAddressCmd, validateAddressCmd, getWalletInfoCmd, setLabelCmd, getTransactionCmd, getPublicKeyCmd, getSignatureCmd, getTransactionSignaturesCmd, getContractCmd, getGovernanceCmd, getMintRulesCmd, mintInfoCmd, contractCallSendCmd, backupWalletCmd, getAddressCmd, walletCommands } from '../src/commands/wallet';
 
 // The printed lines are compared as text: the colour of an error line is turned off, so that the tests give the same result at a terminal, where it is on
 chalk.level = 0;
@@ -145,6 +145,10 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     // The mirror's cell route: the text of the cell, or 404 with the height while the mirror does not have the cell
     if (url === `/api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(CONTRACT_NAME))}`) return reply(200, { key: NSkey.contractByName(CONTRACT_NAME), value: CONTRACT, height: 42 });
     if (url === `/api/v1/cell?key=${encodeURIComponent(NSkey.contractByName(BROKEN_NAME))}`) return reply(200, { key: NSkey.contractByName(BROKEN_NAME), value: 'not an address', height: 42 });
+    if (url.startsWith('/api/v1/cell?key=') && ruleCells.has(decodeURIComponent(url.slice('/api/v1/cell?key='.length)))) {
+        const key = decodeURIComponent(url.slice('/api/v1/cell?key='.length));
+        return reply(200, { key, value: ruleCells.get(key), height: 42 });
+    }
     if (url.startsWith('/api/v1/cell?key=')) return reply(404, { error: 'ERR_KEY_NOT_FOUND', message: 'Cell not found', details: { height: 42 } });
     if (url === `/api/v1/transactions/${TXID}`) return reply(200, { txid: TXID, type: 'transfer', from: OTHER, to: ADDRESS0, amount: '2', asset: 'SBRIT', timestamp: 1760700000123, blockCount: 7, position: 0, fee: { amount: '0.01', asset: 'SBRIT' } });
     // A mint: a transaction that paid no fee, so its record has none
@@ -204,6 +208,8 @@ function output(): string {
 
 // What the mirror answers on its mint route
 let mintAnswer: Record<string, unknown> = {};
+// The governance and mint rules cells the fake mirror holds, by key; a test sets what its case needs
+const ruleCells = new Map<string, unknown>();
 
 describe('Wallet commands', () => {
     before(async () => {
@@ -540,6 +546,64 @@ describe('Wallet commands', () => {
         await mintInfoCmd.handler(['now']);
         assert.deepEqual(errors, ['Error: Usage: mintinfo']);
         assert.deepEqual(mirrorRequests, []);
+    });
+
+    it('getgovernance prints the governance rules of the mirror with one request, reports rules that are not there, and takes no argument', async () => {
+        reset();
+        const rules = { validator: { minimumDepositSBRIT: '1000' }, accountableNode: { jurisdictionWhitelist: ['US', 'UK'] }, publishedAt: 1797896442917 };
+        ruleCells.set(NSkey.governanceRules(), rules);
+        await getGovernanceCmd.handler([]);
+        assert.deepEqual(JSON.parse(output()), rules);
+        assert.deepEqual(mirrorRequests, [`GET /api/v1/cell?key=${encodeURIComponent(NSkey.governanceRules())}`]);
+        assert.deepEqual(errors, []);
+        reset();
+        ruleCells.clear();
+        await getGovernanceCmd.handler([]);
+        assert.deepEqual([lines, errors], [[], ['Error: The governance rules were not found']]);
+        reset();
+        await getGovernanceCmd.handler(['now']);
+        assert.deepEqual(errors, ['Error: Usage: getgovernance']);
+        assert.deepEqual(mirrorRequests, []);
+    });
+
+    it('getmintrules prints the rules of the version the chain names as current, or of the version given, and refuses a version that is not a number', async () => {
+        const first = { amountPerInterval: '100', intervalMilliSeconds: 3600000, accountableNodeShare: 10, validatorShare: 5, policyVersion: 1 };
+        const second = { ...first, amountPerInterval: '50', policyVersion: 2 };
+        const cellRequest = (key: string): string => `GET /api/v1/cell?key=${encodeURIComponent(key)}`;
+        ruleCells.set(NSkey.governanceCurrentMintRules(), '2');
+        ruleCells.set(NSkey.governanceMintRules(1), first);
+        ruleCells.set(NSkey.governanceMintRules(2), second);
+        reset();
+        await getMintRulesCmd.handler([]);
+        assert.deepEqual(JSON.parse(output()), second);
+        assert.deepEqual(mirrorRequests, [cellRequest(NSkey.governanceCurrentMintRules()), cellRequest(NSkey.governanceMintRules(2))]);
+        assert.deepEqual(errors, []);
+        // A version given is read directly: the current version is not asked
+        reset();
+        await getMintRulesCmd.handler(['1']);
+        assert.deepEqual(JSON.parse(output()), first);
+        assert.deepEqual(mirrorRequests, [cellRequest(NSkey.governanceMintRules(1))]);
+        reset();
+        await getMintRulesCmd.handler(['3']);
+        assert.deepEqual([lines, errors], [[], ['Error: Mint rules version 3 not found']]);
+        for (const bad of [['0'], ['one'], ['1.5'], ['1', '2']]) {
+            reset();
+            await getMintRulesCmd.handler(bad);
+            assert.deepEqual(errors, ['Error: Usage: getmintrules [version]']);
+            assert.deepEqual(mirrorRequests, []);
+        }
+        // Before the mint rules are published the chain names no current version
+        ruleCells.clear();
+        reset();
+        await getMintRulesCmd.handler([]);
+        assert.deepEqual([lines, errors], [[], ['Error: The chain has no mint rules yet']]);
+        // A current cell that holds no version number is reported, and no rules are asked for
+        ruleCells.set(NSkey.governanceCurrentMintRules(), 'latest');
+        reset();
+        await getMintRulesCmd.handler([]);
+        assert.deepEqual(errors, [`Error: getmintrules failed: The cell ${NSkey.governanceCurrentMintRules()} does not hold a version number`]);
+        assert.deepEqual(mirrorRequests, [cellRequest(NSkey.governanceCurrentMintRules())]);
+        ruleCells.clear();
     });
 
     it('addressbalance answers any address and refuses a bad one', async () => {
