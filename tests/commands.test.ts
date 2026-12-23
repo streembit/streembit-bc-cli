@@ -3,7 +3,7 @@
  * reach the mirror, the contract metadata of fetchContract included; the node receives signed transactions
  * and the faucet request only. Anything else the node receives fails the test.
  * The contract addresses by name are cells of the mirror, read through its cell route.
- * The network is devnet: NETWORK is set as a user sets it, and registered with the SDK as the CLI does at its start.
+ * The network is devnet: --network is given as a user gives it, and registered with the SDK as the CLI does at its start.
  *
  * The rule of these tests: if a test failed, the fix would be in the CLI's code: arguments, prompts, what is printed, which
  * request goes to the mirror and which to the node. The encryption of the wallet file, the signatures and the rules of
@@ -20,7 +20,7 @@ import * as path from 'node:path';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'streembit-cli-commands-'));
 process.env.WALLET_DATA_DIR = tempDir;
-process.env.NETWORK = 'devnet';
+process.argv.push('--network', 'devnet');
 delete process.env.CHAIN_ID;
 
 import { configureApi, configureReadApi } from 'streembit-bc-sdk/api';

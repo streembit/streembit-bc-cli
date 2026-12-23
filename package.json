@@ -46,7 +46,8 @@
   "dependencies": {
     "chalk": "4.1.2",
     "streembit-bc-sdk": "1.0.12",
-    "streembit-bc-types": "1.0.11"
+    "streembit-bc-types": "1.0.11",
+    "streembit-blockchain-registry": "1.0.7"
   },
   "devDependencies": {
     "@types/node": "26.6.6",

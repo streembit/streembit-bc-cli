@@ -1,7 +1,7 @@
 /**
  * The HD wallet of the CLI: keys, file, accounts and addresses from the SDK, balances from a fake read mirror. The node address
  * points at a closed port, so a read that went to the Accountable Node would fail the test. WALLET_DATA_DIR points at a temporary directory for the whole file.
- * The network is devnet: NETWORK is set as a user sets it, and registered with the SDK as the CLI does at its start.
+ * The network is devnet: --network is given as a user gives it, and registered with the SDK as the CLI does at its start.
  *
  * The rule of these tests: if a test failed, the fix would be in the CLI's code. The encryption of the wallet file, the
  * derivation, the signatures and the rules of accounts and addresses are the SDK's and are tested there. The tests work on
@@ -18,7 +18,7 @@ import * as path from 'node:path';
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'streembit-cli-wallet-'));
 process.env.WALLET_DATA_DIR = tempDir;
-process.env.NETWORK = 'devnet';
+process.argv.push('--network', 'devnet');
 delete process.env.CHAIN_ID;
 
 import { configureApi, configureReadApi, WalletRuleError } from 'streembit-bc-sdk/api';
@@ -27,7 +27,7 @@ import { CHAIN_ID } from 'streembit-bc-types';
 import { spawn } from 'node:child_process';
 import { HDWallet } from '../src/wallet';
 import { withFileLock, writeJsonToFile, readJsonFromFile } from '../src/files';
-import { WalletPath, Network, ChainId } from '../src/config';
+import { WalletPath, DataDir, Network, ChainId, CommandLine, ReadUrl, NodeUrl } from '../src/config';
 
 /** The BIP-39 test phrase of 24 words */
 const MNEMONIC = `${'abandon '.repeat(23)}art`;
@@ -307,11 +307,13 @@ describe('HDWallet (CLI)', () => {
         assert.equal(fs.existsSync(`${WalletPath()}.lock`), false);
     });
 
-    it('reads the network and the chain from NETWORK and CHAIN_ID: mainnet and the first chain when they are not set', () => {
+    it('reads the network from --network and the chain from CHAIN_ID: mainnet and the first chain when they are not given', () => {
+        const argv = process.argv;
         try {
             // A user who states nothing is on mainnet, on the first chain of the network
-            delete process.env.NETWORK;
+            process.argv = [argv[0], argv[1]];
             assert.equal(Network(), 'mainnet');
+            assert.deepEqual(CommandLine(), []);
             assert.equal(ChainId(), undefined);
             process.env.CHAIN_ID = String(CHAIN_ID.DEVNET_2);
             assert.equal(ChainId(), CHAIN_ID.DEVNET_2);
@@ -319,40 +321,138 @@ describe('HDWallet (CLI)', () => {
             assert.throws(() => ChainId(), /CHAIN_ID must be a whole number/);
             delete process.env.CHAIN_ID;
 
-            process.env.NETWORK = ' testnet ';
+            // The option stands anywhere on the command line, and the command gets its own arguments without it
+            process.argv = [argv[0], argv[1], 'getbalance', '--network', 'testnet', '--account', '1'];
             assert.equal(Network(), 'testnet');
+            assert.deepEqual(CommandLine(), ['getbalance', '--account', '1']);
+            process.argv = [argv[0], argv[1], '--network=devnet', 'help'];
+            assert.equal(Network(), 'devnet');
+            assert.deepEqual(CommandLine(), ['help']);
+
+            // The option without a name is refused, never read as mainnet
+            for (const args of [['help', '--network'], ['--network', '--yes'], ['--network=']]) {
+                process.argv = [argv[0], argv[1], ...args];
+                assert.throws(() => Network(), /--network needs the name of a network: mainnet, testnet, devnet/);
+                assert.throws(() => CommandLine(), /--network needs the name of a network/);
+            }
+
+            // NETWORK in the environment names nothing
+            process.env.NETWORK = 'testnet';
+            process.argv = [argv[0], argv[1]];
+            assert.equal(Network(), 'mainnet');
         } finally {
             delete process.env.CHAIN_ID;
-            process.env.NETWORK = 'devnet';
+            delete process.env.NETWORK;
+            process.argv = argv;
         }
         assert.equal(Network(), 'devnet');
     });
 
-    it('does not start with a NETWORK that is not a network or a CHAIN_ID that is not one of the network: the command ends with an error and exit code 1', async () => {
+    it('keeps the wallet file of mainnet in the wallet folder and of a test network in the folder of its name under it, and in WALLET_DATA_DIR as given on every network', () => {
+        const argv = process.argv;
+        const mainnetDir = path.join(os.homedir(), '.streembit', 'wallet');
+        try {
+            delete process.env.WALLET_DATA_DIR;
+            process.argv = [argv[0], argv[1]];
+            assert.deepEqual([DataDir(), WalletPath()], [mainnetDir, path.join(mainnetDir, 'wallet.json')]);
+            process.argv = [argv[0], argv[1], '--network', 'mainnet'];
+            assert.equal(DataDir(), mainnetDir);
+            for (const network of ['testnet', 'devnet']) {
+                process.argv = [argv[0], argv[1], 'getwalletinfo', '--network', network];
+                assert.deepEqual([DataDir(), WalletPath()], [path.join(mainnetDir, network), path.join(mainnetDir, network, 'wallet.json')]);
+            }
+            // The folder the user sets is used as given, whatever the network
+            process.env.WALLET_DATA_DIR = tempDir;
+            for (const args of [[], ['--network', 'testnet'], ['--network', 'devnet']]) {
+                process.argv = [argv[0], argv[1], ...args];
+                assert.equal(DataDir(), tempDir);
+            }
+        } finally {
+            process.env.WALLET_DATA_DIR = tempDir;
+            process.argv = argv;
+        }
+        assert.equal(WalletPath(), path.join(tempDir, 'wallet.json'));
+    });
+
+    it('takes the two addresses from the registry package for the network and chain, READ_URL and NODE_URL each in its place when set, and has none on a network the registry publishes none for', () => {
+        const saved = { READ_URL: process.env.READ_URL, NODE_URL: process.env.NODE_URL };
+        try {
+            delete process.env.READ_URL;
+            delete process.env.NODE_URL;
+            configureNetwork('mainnet');
+            const published = JSON.parse(fs.readFileSync(require.resolve('streembit-blockchain-registry/client-settings/mainnet.json'), 'utf8')).chains[String(CHAIN_ID.MAINNET)];
+            assert.match(published.readUrl, /^https:\/\/[^/]+$/);
+            assert.match(published.nodeUrl, /^https:\/\/[^/]+$/);
+            assert.deepEqual([ReadUrl(), NodeUrl()], [published.readUrl, published.nodeUrl]);
+            // One variable set: that address is the user's, the other stays the published one
+            process.env.READ_URL = ' http://127.0.0.1:8090/ ';
+            assert.deepEqual([ReadUrl(), NodeUrl()], ['http://127.0.0.1:8090', published.nodeUrl]);
+            delete process.env.READ_URL;
+            process.env.NODE_URL = 'http://127.0.0.1:8080';
+            assert.deepEqual([ReadUrl(), NodeUrl()], [published.readUrl, 'http://127.0.0.1:8080']);
+
+            // devnet has no client settings file: each address is the user's or there is none
+            configureNetwork('devnet');
+            assert.equal(NodeUrl(), 'http://127.0.0.1:8080');
+            assert.throws(() => ReadUrl(), new RegExp(`No addresses are published for devnet, chain ${CHAIN_ID.DEVNET_1}\\. Set READ_URL .* and NODE_URL `));
+            delete process.env.NODE_URL;
+            assert.throws(() => NodeUrl(), /No addresses are published for devnet/);
+        } finally {
+            for (const name of ['READ_URL', 'NODE_URL'] as const) {
+                if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name];
+            }
+            configureNetwork('devnet');
+        }
+    });
+
+    it('does not start with a --network that is not a network, a CHAIN_ID that is not one of the network, or without addresses on a network that has none published: the command ends with an error and exit code 1', async () => {
         const mirror = server.address();
         if (!mirror || typeof mirror === 'string') throw new Error('server has no port');
-        const start = (env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> => new Promise(resolve => {
-            const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts', 'validateaddress', ADDRESS0], { cwd: path.resolve(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, READ_URL: `http://127.0.0.1:${mirror.port}`, FORCE_COLOR: '0', ...env } });
+        const local = { READ_URL: `http://127.0.0.1:${mirror.port}`, NODE_URL: 'http://127.0.0.1:1' };
+        const { READ_URL: _read, NODE_URL: _node, NETWORK: _network, CHAIN_ID: _chain, ...clean } = process.env;
+        const start = (args: string[], env: Record<string, string>): Promise<{ code: number | null; out: string; err: string }> => new Promise(resolve => {
+            const child = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts', ...args], { cwd: path.resolve(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'], env: { ...clean, FORCE_COLOR: '0', ...env } });
             let out = '';
             let err = '';
             child.stdout.on('data', chunk => { out += chunk; });
             child.stderr.on('data', chunk => { err += chunk; });
             child.on('close', code => resolve({ code, out: out.trim(), err: err.trim() }));
         });
-        const [unknownNetwork, foreignChain, notNumber, secondChain] = await Promise.all([
-            start({ NETWORK: 'moonnet' }),
-            start({ NETWORK: 'devnet', CHAIN_ID: String(CHAIN_ID.MAINNET) }),
-            start({ NETWORK: 'devnet', CHAIN_ID: 'four' }),
-            start({ NETWORK: 'devnet', CHAIN_ID: String(CHAIN_ID.DEVNET_2) })
+        const validate = ['validateaddress', ADDRESS0];
+        const [unknownNetwork, noName, foreignChain, notNumber, secondChain, optionLast, noAddresses, readOnly, published, ignored] = await Promise.all([
+            start(['--network', 'moonnet', ...validate], local),
+            start([...validate, '--network'], local),
+            start(['--network', 'devnet', ...validate], { ...local, CHAIN_ID: String(CHAIN_ID.MAINNET) }),
+            start(['--network', 'devnet', ...validate], { ...local, CHAIN_ID: 'four' }),
+            start(['--network', 'devnet', ...validate], { ...local, CHAIN_ID: String(CHAIN_ID.DEVNET_2) }),
+            start([...validate, '--network=devnet'], local),
+            start(['--network', 'devnet', ...validate], {}),
+            start(['--network', 'devnet', ...validate], { READ_URL: local.READ_URL }),
+            // mainnet, nothing set: the addresses are the published ones, and help sends no request
+            start(['help', 'validateaddress'], {}),
+            // NETWORK in the environment is not read: the run is on mainnet with the published addresses
+            start(['help', 'validateaddress'], { NETWORK: 'devnet' })
         ]);
         assert.deepEqual([unknownNetwork.code, unknownNetwork.out], [1, '']);
         assert.match(unknownNetwork.err, /Fatal error: Unknown network "moonnet"/);
+        assert.deepEqual([noName.code, noName.out], [1, '']);
+        assert.match(noName.err, /Fatal error: --network needs the name of a network: mainnet, testnet, devnet/);
         assert.deepEqual([foreignChain.code, foreignChain.out], [1, '']);
         assert.match(foreignChain.err, new RegExp(`Fatal error: Unknown chain id "${CHAIN_ID.MAINNET}" of devnet`));
         assert.deepEqual([notNumber.code, notNumber.out], [1, '']);
         assert.match(notNumber.err, /Fatal error: CHAIN_ID must be a whole number/);
-        // The second chain of the network is one of its chains: the command runs
-        assert.equal(secondChain.code, 0, secondChain.err);
-        assert.deepEqual(JSON.parse(secondChain.out), { isvalid: true, address: ADDRESS0, iscontract: false });
+        // The second chain of the network is one of its chains, and the option may follow the command: the command runs
+        for (const run of [secondChain, optionLast]) {
+            assert.equal(run.code, 0, run.err);
+            assert.deepEqual(JSON.parse(run.out), { isvalid: true, address: ADDRESS0, iscontract: false });
+        }
+        for (const run of [noAddresses, readOnly]) {
+            assert.deepEqual([run.code, run.out], [1, '']);
+            assert.match(run.err, new RegExp(`Fatal error: No addresses are published for devnet, chain ${CHAIN_ID.DEVNET_1}\\. Set READ_URL .* and NODE_URL `));
+        }
+        for (const run of [published, ignored]) {
+            assert.equal(run.code, 0, run.err);
+            assert.match(run.out, /validateaddress/);
+        }
     });
 });

@@ -50,33 +50,54 @@ well, run `npm link` once in the directory; `npm unlink -g streembit-bc-cli` rem
 
 ## Configuration
 
-| Variable          | Default                       | Purpose                                                         |
-|-------------------|-------------------------------|-----------------------------------------------------------------|
-| `READ_URL`        | none, required                | A read mirror's public API: every read goes there                |
-| `NODE_URL`        | `http://127.0.0.1:8080`       | The Accountable Node's public API: transaction submission, multisig requests and the faucet request |
-| `NETWORK`         | `mainnet`                     | The network the CLI runs for: `mainnet`, `testnet` or `devnet`   |
-| `CHAIN_ID`        | the first chain of the network | The chain of the network, for a developer or tester on its second chain |
-| `WALLET_PASSWORD` | unset                         | The wallet password, for running without a prompt                |
-| `WALLET_DATA_DIR` | `<home>/.streembit/wallet`    | Where `wallet.json` is kept                                      |
-| `STREEMBIT_DEBUG` | unset                         | `1` prints the wallet's debug log to stderr                      |
+A user on mainnet configures nothing: `streembit-cli` runs for `mainnet` and takes the address of the read
+mirror and of the Accountable Node from the `streembit-blockchain-registry` package, the published configuration
+of the network, which is installed with the CLI.
 
-The CLI does not start without `READ_URL`: every command, `help` and `validateaddress` included, ends with
-an error and exit code 1 until it is set. When the mirror does not answer, the shell still starts, so a wallet
-can be created, opened and its addresses shown offline; the chain commands then report the connection error.
+| Option             | Default   | Purpose                                                        |
+|--------------------|-----------|----------------------------------------------------------------|
+| `--network <name>` | `mainnet` | The network the CLI runs for: `mainnet`, `testnet` or `devnet` |
 
-The network is the one thing the CLI states about the chain. `NETWORK` names it, and a user who sets nothing is
-on `mainnet`. The chain id, the protocol version and the signature scheme follow from the network by the tables
-of `streembit-bc-types`; none of them is a setting, and none is learned from the mirror. A network can have a
-second chain for developers and testers: the chain ids are 1 for `mainnet`, 2 and 3 for `testnet`, 4 and 5 for
-`devnet`, and `CHAIN_ID` names the chain when it is not the first of its network. The CLI does not start with a
-`NETWORK` that is not one of the three or a `CHAIN_ID` that is not one of the network's: every command ends with
-an error and exit code 1. A transaction is built for the stated network and chain, a new wallet file records the
-network, and a mirror that serves another chain is refused when its status is read.
+| Variable          | Default                         | Purpose                                                         |
+|-------------------|---------------------------------|-----------------------------------------------------------------|
+| `READ_URL`        | the registry's read mirror      | A read mirror's public API: every read goes there                |
+| `NODE_URL`        | the registry's Accountable Node | The Accountable Node's public API: transaction submission, multisig requests and the faucet request |
+| `CHAIN_ID`        | unset                           | For developers only, see below                                   |
+| `WALLET_PASSWORD` | unset                           | The wallet password, for running without a prompt                |
+| `WALLET_DATA_DIR` | the folder of the network       | Where `wallet.json` is kept, see below                           |
+| `STREEMBIT_DEBUG` | unset                           | `1` prints the wallet's debug log to stderr                      |
+
+**The network.** `--network` names it, in the shell and in a one-shot command alike, and can stand anywhere on
+the command line; without it the CLI runs for `mainnet`. The network is the one thing the CLI states about the
+chain: a transaction is built for it, a new wallet file records it, and a mirror that serves another chain is
+refused when its status is read. With a name that is not one of the three networks the CLI does not start: every
+command ends with an error and exit code 1.
+
+**The addresses.** The registry publishes the two addresses of a network in its client settings, and the CLI
+uses the ones of its network. `READ_URL` and `NODE_URL`, when set, are used instead, each on its own: this is
+how to use another read mirror, or a node and mirror of your own. Today the registry publishes addresses for
+`mainnet` only. On a network without published addresses, `testnet` and `devnet` today, both variables must be
+set: until they are, every command, `help` and `validateaddress` included, ends with an error and exit code 1.
+A published address that changes reaches the CLI with a new version of the CLI. When the mirror does not answer,
+the shell still starts, so a wallet can be created, opened and its addresses shown offline; the chain commands
+then report the connection error.
+
+**The wallet file.** Each network has its own wallet file, so the wallet of a test network is never the mainnet
+wallet: `<home>/.streembit/wallet/wallet.json` on `mainnet`, `<home>/.streembit/wallet/testnet/wallet.json` on
+`testnet` and `<home>/.streembit/wallet/devnet/wallet.json` on `devnet`. The shell shows the folder at start as
+`Data directory`. `WALLET_DATA_DIR`, when set, is used exactly as given on every network: the wallet file is
+`wallet.json` in that folder, whatever the network.
+
+**The chain id.** The chain follows from the network, so there is nothing to set on `mainnet` or `testnet`.
+`CHAIN_ID` is a developer's setting: a development network can have a second chain, and `CHAIN_ID` names it.
+The CLI does not start with a `CHAIN_ID` that is not one of the network's.
 
 ```bash
-READ_URL=https://mirror.example.org NODE_URL=https://node.example.org streembit-cli                  # mainnet
-NETWORK=devnet READ_URL=http://127.0.0.1:8090 NODE_URL=http://127.0.0.1:8080 streembit-cli          # devnet, chain 4
-NETWORK=devnet CHAIN_ID=5 READ_URL=http://127.0.0.1:8090 NODE_URL=http://127.0.0.1:8080 streembit-cli
+streembit-cli                                                                                    # mainnet
+streembit-cli getblockcount                                                                      # mainnet, one command
+READ_URL=https://mirror.example.org streembit-cli                                                # mainnet, another read mirror
+READ_URL=http://127.0.0.1:8090 NODE_URL=http://127.0.0.1:8080 streembit-cli --network devnet     # a local devnet
+READ_URL=http://127.0.0.1:8090 NODE_URL=http://127.0.0.1:8080 streembit-cli --network devnet getblockcount
 ```
 
 ## One-shot and scripted use
@@ -309,13 +330,13 @@ The answer is JSON on stdout, the same in the shell and as a single command:
   prints a note on stderr and does not wait. `gettransaction <txid>` shows the transfer once it is in a block.
 - The amount is the node's decision; there is no amount option. The request is not signed, and nothing is
   confirmed at a prompt, because nothing of the wallet is spent.
-- The network is the one stated with `NETWORK`. On any other network than `devnet` and `testnet` nothing is
+- The network is the one stated with `--network`. On any other network than `devnet` and `testnet` nothing is
   sent to the node. The faucet request is the only request of this command: it goes to `NODE_URL`.
 - A refusal is an error on stderr with exit code 1, and nothing was paid:
 
 | Refusal | Meaning |
 |---|---|
-| `The faucet is not available on <network> ...` | `NETWORK`, or the node, is a network without a faucet |
+| `The faucet is not available on <network> ...` | the network of the CLI, or the node, is a network without a faucet |
 | `The faucet is served by the Accountable Node only ...` | `NODE_URL` is a validator, not the Accountable Node |
 | `Address ... already holds 0.5 SBRIT or more ...` | the faucet pays only an address that holds less than the grant |
 | `The faucet is empty ...` | the node's own address cannot pay now; try again later |
@@ -383,9 +404,12 @@ npm test             # node:test against a fake mirror and node
 npm run build        # tsc to dist/
 ```
 
-`streembit-bc-sdk` and `streembit-bc-types` are pinned in `package.json` to exact npm versions, the ones this
-version of the CLI was built and tested against. To take a new version of either package: change the version
-in `package.json`, run `npm install`, type-check and test.
+`npm run dev -- --network devnet` runs the checkout for another network.
+
+`streembit-bc-sdk`, `streembit-bc-types` and `streembit-blockchain-registry` are pinned in `package.json` to
+exact npm versions, the ones this version of the CLI was built and tested against. To take a new version of one
+of them, for example a registry version with a changed address: change the version in `package.json`, run
+`npm install`, type-check and test.
 
 ## Licence
 
@@ -395,7 +419,7 @@ MIT. See [LICENSE](LICENSE).
 
 ```
 src/index.ts             entry point: configuration, command registration, one-shot mode, the shell
-src/config.ts            READ_URL, NODE_URL, NETWORK, CHAIN_ID, WALLET_DATA_DIR
+src/config.ts            --network, the addresses from the registry or READ_URL and NODE_URL, CHAIN_ID, WALLET_DATA_DIR
 src/wallet.ts            the HD wallet: keys and file from the SDK, balances from the read mirror
 src/files.ts             wallet file read and write
 src/log.ts               the logger (silent unless STREEMBIT_DEBUG=1)
